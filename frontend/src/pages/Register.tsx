@@ -151,7 +151,7 @@ export default function Register() {
           </form>
         )}
 
-        <p className="text-center text-xs text-gray-300 mt-6">v1.2.0</p>
+        <p className="text-center text-xs text-gray-300 mt-6">v1.3.0</p>
       </div>
     </div>
   )
