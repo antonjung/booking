@@ -1,6 +1,7 @@
 import { useState, useEffect, FormEvent } from 'react'
 import client from '../api/client'
 import { Facility } from '../types'
+import BookingSlots from '../components/BookingSlots'
 
 interface FacilityForm {
   name: string
@@ -274,6 +275,8 @@ export default function AdminFacilities() {
           </div>
         </div>
       )}
+
+      <BookingSlots />
     </div>
   )
 }

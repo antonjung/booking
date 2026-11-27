@@ -20,10 +20,18 @@ service cloud.firestore {
     function validTime(t) { return t is string && t.matches('^[0-2][0-9]:[0-5][0-9]$'); }
     function shortText(v, max) { return v == null || (v is string && v.size() <= max); }
     // Timed: up to 8 hours. All day: midnight to midnight, with an inclusive end date.
+    // A named slot must match the admin's definition of it.
+    function matchesSlot(d) {
+      let slot = get(/databases/$(database)/documents/timeslots/$(string(d.slot_id))).data;
+      return d.start_time == slot.start_time && d.duration_slots == slot.duration_slots
+        && d.slot_name == slot.name;
+    }
     function validShape(d) {
       return (d.get('all_day', false) == false && d.get('end_date', null) == null
-          && d.duration_slots is int && d.duration_slots >= 1 && d.duration_slots <= 16)
-        || (d.get('all_day', false) == true && d.start_time == '00:00' && d.duration_slots == 48
+          && ((d.get('slot_id', null) == null && d.get('slot_name', null) == null
+              && d.duration_slots is int && d.duration_slots >= 1 && d.duration_slots <= 16)
+            || (d.get('slot_id', null) != null && matchesSlot(d))))
+        || (d.get('all_day', false) == true && d.get('slot_id', null) == null && d.start_time == '00:00' && d.duration_slots == 48
           && validDate(d.end_date) && d.end_date >= d.date);
     }
 
@@ -57,13 +65,39 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    // Named times offered on the booking form
+    match /timeslots/{id} {
+      allow read: if member();
+      allow create, update: if isAdmin()
+        && string(request.resource.data.id) == id
+        && request.resource.data.name is string && request.resource.data.name.size() > 0
+        && validTime(request.resource.data.start_time)
+        && request.resource.data.duration_slots is int
+        && request.resource.data.duration_slots >= 1 && request.resource.data.duration_slots <= 48;
+      allow delete: if isAdmin();
+    }
+
+    // The last booking number handed out; it only ever goes up by one
+    match /counters/bookings {
+      allow read: if member();
+      allow create: if member() && request.resource.data.keys().hasOnly(['last'])
+        && request.resource.data.last == 1;
+      allow update: if member() && request.resource.data.keys().hasOnly(['last'])
+        && request.resource.data.last == resource.data.last + 1;
+    }
+
+    function lastRef() {
+      let path = /databases/$(database)/documents/counters/bookings;
+      return exists(path) ? get(path).data.last : 0;
+    }
+
     match /bookings/{id} {
       allow read: if member();
 
       allow create: if member()
         && request.resource.data.keys().hasOnly(['id', 'facility_id', 'booker_id', 'date', 'start_time',
              'all_day', 'end_date', 'duration_slots', 'status', 'notes', 'organisation', 'batch_id', 'controller_id',
-             'controller_notes', 'created_at', 'updated_at'])
+             'controller_notes', 'created_at', 'updated_at', 'ref', 'slot_id', 'slot_name'])
         && request.resource.data.id is int
         && string(request.resource.data.id) == id
         && request.resource.data.booker_id == request.auth.uid
@@ -71,19 +105,40 @@ service cloud.firestore {
         && request.resource.data.controller_id == null
         && request.resource.data.controller_notes == null
         && validShape(request.resource.data)
+        // takes the next number, and moves the counter on in the same write
+        && request.resource.data.ref == lastRef() + 1
+        && getAfter(/databases/$(database)/documents/counters/bookings).data.last == request.resource.data.ref
         && validDate(request.resource.data.date)
         && validTime(request.resource.data.start_time)
         && shortText(request.resource.data.notes, 2000)
         && get(/databases/$(database)/documents/facilities/$(string(request.resource.data.facility_id))).data.active == true;
 
-      allow update: if isStaff()
-        // owner moves a pending timed booking
+      // A new date or time, with the same length of day and nothing else forged
+      function validMove() {
+        let d = request.resource.data;
+        return validDate(d.date) && validTime(d.start_time)
+          && (d.get('all_day', false) == true
+            ? d.start_time == '00:00' && validDate(d.end_date) && d.end_date >= d.date
+            : d.get('end_date', null) == null)
+          // keeps its slot only if the time is unchanged
+          && (!changed().hasAny(['start_time', 'slot_id', 'slot_name'])
+            || (d.slot_id == null && d.slot_name == null));
+      }
+
+      allow update: if (isStaff() && !changed().hasAny(['ref']))
+        // owner moves a pending booking
         || (member() && resource.data.booker_id == request.auth.uid
           && resource.data.status == 'pending'
-          && resource.data.get('all_day', false) == false
-          && changed().hasOnly(['date', 'start_time', 'updated_at'])
-          && validDate(request.resource.data.date)
-          && validTime(request.resource.data.start_time))
+          && changed().hasOnly(['date', 'start_time', 'end_date', 'slot_id', 'slot_name', 'updated_at'])
+          && validMove())
+        // owner moves an approved booking: it needs approval again, and the old time is given up
+        || (member() && resource.data.booker_id == request.auth.uid
+          && resource.data.status == 'approved'
+          && request.resource.data.status == 'pending'
+          && changed().hasOnly(['status', 'date', 'start_time', 'end_date', 'slot_id', 'slot_name', 'updated_at'])
+          && changed().hasAny(['date', 'start_time'])
+          && validMove()
+          && !(id in getAfter(/databases/$(database)/documents/days/$(resource.data.date)).data.slots))
         // owner asks to cancel an approved booking
         || (member() && resource.data.booker_id == request.auth.uid
           && resource.data.status == 'approved'
@@ -99,6 +154,14 @@ service cloud.firestore {
     match /days/{date} {
       allow read: if member();
       allow write: if isStaff();
+      // An owner moving their approved booking removes that one entry
+      allow update: if member()
+        && request.resource.data.keys().hasOnly(['slots', 'released'])
+        && request.resource.data.slots.diff(resource.data.slots).affectedKeys().hasOnly([request.resource.data.released])
+        && !(request.resource.data.released in request.resource.data.slots)
+        && get(/databases/$(database)/documents/bookings/$(request.resource.data.released)).data.booker_id == request.auth.uid
+        && get(/databases/$(database)/documents/bookings/$(request.resource.data.released)).data.status == 'approved'
+        && getAfter(/databases/$(database)/documents/bookings/$(request.resource.data.released)).data.status == 'pending';
     }
 
     match /notifications/{id} {

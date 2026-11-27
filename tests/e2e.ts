@@ -13,7 +13,7 @@ async function main() {
   const { auth, db } = await import('../frontend/src/lib/firebase')
   const { default: client, submitRegistration } = await import('../frontend/src/api/client')
   const { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } = await import('firebase/auth')
-  const { doc, getDoc, getDocs, setDoc, updateDoc, collection } = await import('firebase/firestore')
+  const { doc, getDoc, getDocs, setDoc, updateDoc, collection, runTransaction } = await import('firebase/firestore')
 
   const signIn = (email: string) => signInWithEmailAndPassword(auth, email, PASSWORD)
   const errorOf = (e: unknown) => (e as { response?: { data?: { error?: string } } }).response?.data?.error ?? String(e)
@@ -78,7 +78,15 @@ async function main() {
   assert.equal(first.facility_name, 'Small Room')
   assert.equal(first.booker_name, 'bella')
   assert.equal(first.end_time, '12:00')
+  assert.equal(first.ref, 1)
   ok('booker creates a booking')
+  await refused('a booking cannot skip the numbering', () =>
+    setDoc(doc(db, 'bookings', '3'), { id: 3, ref: 99, facility_id: room.id, booker_id: booker.id, date: '2027-03-09',
+      start_time: '09:00', duration_slots: 2, status: 'pending', controller_id: null, controller_notes: null }))
+  await refused('a booking cannot reuse a number', () =>
+    setDoc(doc(db, 'bookings', '4'), { id: 4, ref: 1, facility_id: room.id, booker_id: booker.id, date: '2027-03-09',
+      start_time: '09:00', duration_slots: 2, status: 'pending', controller_id: null, controller_notes: null }))
+  await refused('counter cannot be reset', () => setDoc(doc(db, 'counters', 'bookings'), { last: 0 }))
 
   await refused('booker cannot approve', () => client.put(`/bookings/${first.id}/approve`, {}))
   await refused('booker cannot approve by writing directly', () =>
@@ -94,12 +102,26 @@ async function main() {
   await signIn('oscar@test.local')
   const rival = (await client.post('/bookings', { ...request, start_time: '11:00' })).data
   await refused('booker cannot move another booking', () =>
-    client.patch(`/bookings/${first.id}`, { date: '2027-03-02', start_time: '09:00' }))
+    client.patch(`/bookings/${first.id}`, { date: '2027-03-02', start_time: '09:00' }), /Not your booking/)
+  await refused('nor by writing directly', () =>
+    updateDoc(doc(db, 'bookings', String(first.id)), { date: '2027-03-02' }))
   await refused('booker cannot delete another booking', () => client.delete(`/bookings/${first.id}`))
+
+  assert.equal(rival.ref, 2)
+  assert.equal((await client.get('/bookings?ref=1')).data[0].id, first.id)
+  assert.equal((await client.get('/bookings?ref=77')).data.length, 0)
+  ok('numbers run in order and can be looked up')
+  const burst = await Promise.all(['13:00', '15:00', '17:00'].map(async (start_time, i) =>
+    (await client.post('/bookings', { ...request, date: `2027-06-0${i + 1}`, start_time })).data.ref))
+  assert.deepEqual([...burst].sort(), [3, 4, 5])
+  for (const b of (await client.get('/bookings?status=pending')).data) {
+    if (b.date.startsWith('2027-06')) await client.delete(`/bookings/${b.id}`)
+  }
+  ok('simultaneous requests get different numbers')
 
   // ---- approval and clashes
   await signIn('colin@test.local')
-  assert.equal((await client.get('/notifications/count')).data.count, 2)
+  assert.equal((await client.get('/notifications/count')).data.count, 5)
   ok('staff are told about new requests')
   const approved = (await client.put(`/bookings/${first.id}/approve`, { controller_notes: 'Enjoy' })).data
   assert.equal(approved.status, 'approved')
@@ -162,8 +184,6 @@ async function main() {
   await refused('timed booking cannot claim extra hours', () =>
     setDoc(doc(db, 'bookings', '2'), { id: 2, facility_id: room.id, booker_id: auth.currentUser!.uid, date: '2027-04-20',
       start_time: '00:00', duration_slots: 48, status: 'pending', controller_id: null, controller_notes: null }))
-  await refused('all-day booking cannot be dragged', () =>
-    client.patch(`/bookings/${fair.id}`, { date: '2027-04-12', start_time: '09:00' }), /cannot be moved/)
 
   await signIn('colin@test.local')
   await client.put(`/bookings/${fair.id}/approve`, {})
@@ -195,6 +215,100 @@ async function main() {
     assert.deepEqual((await getDoc(doc(db, 'days', date))).data()?.slots, {})
   }
   ok('deleting frees every date')
+
+  // ---- booking slots
+  await signIn('admin@test.local')
+  const morning = (await client.post('/timeslots', { name: 'Morning', start_time: '09:00', duration_slots: 8 })).data
+  const long = (await client.post('/timeslots', { name: 'Long day', start_time: '09:00', duration_slots: 24 })).data
+  assert.equal((await client.get('/timeslots')).data.length, 2)
+  ok('admin creates booking slots')
+
+  await signIn('bella@test.local')
+  await refused('booker cannot create a slot', () =>
+    client.post('/timeslots', { name: 'Mine', start_time: '09:00', duration_slots: 2 }))
+  const am = (await client.post('/bookings', { facility_id: room.id, date: '2027-07-01', slot_id: morning.id })).data
+  assert.equal(am.start_time, '09:00')
+  assert.equal(am.end_time, '13:00')
+  assert.equal(am.slot_name, 'Morning')
+  ok('booker books by slot')
+  assert.equal((await client.post('/bookings', { facility_id: room.id, date: '2027-07-02', slot_id: long.id })).data.end_time, '21:00')
+  ok('a slot may be longer than a custom time')
+  const custom = (await client.post('/bookings', { facility_id: room.id, date: '2027-07-03', start_time: '14:00', duration_slots: 2 })).data
+  assert.equal(custom.slot_name, null)
+  ok('booking by time still works')
+  await refused('cannot claim a slot with different times', () => runTransaction(db, async tx => {
+    const counter = doc(db, 'counters', 'bookings')
+    const ref = (await tx.get(counter)).data()!.last + 1
+    tx.set(counter, { last: ref })
+    tx.set(doc(db, 'bookings', '5'), { id: 5, ref, facility_id: room.id, booker_id: auth.currentUser!.uid, date: '2027-07-04',
+      slot_id: morning.id, slot_name: 'Morning', start_time: '07:00', duration_slots: 30, status: 'pending',
+      controller_id: null, controller_notes: null })
+  }))
+  assert.equal((await client.patch(`/bookings/${am.id}`, { date: '2027-07-05', start_time: '09:00' })).data.slot_name, 'Morning')
+  assert.equal((await client.patch(`/bookings/${am.id}`, { date: '2027-07-05', start_time: '10:00' })).data.slot_name, null)
+  ok('moving to another time drops the slot name')
+
+  await signIn('admin@test.local')
+  await client.delete(`/timeslots/${long.id}`)
+  assert.equal((await client.get('/bookings?date=2027-07-02')).data[0].slot_name, 'Long day')
+  ok('deleting a slot leaves bookings alone')
+  await signIn('colin@test.local')
+
+  // ---- moving bookings
+  const slotsOn = async (date: string) => Object.keys((await getDoc(doc(db, 'days', date))).data()?.slots ?? {})
+  await signIn('bella@test.local')
+  const show = (await client.post('/bookings', {
+    facility_id: room.id, date: '2027-09-01', end_date: '2027-09-03', all_day: true,
+  })).data
+  let moved = (await client.patch(`/bookings/${show.id}`, { date: '2027-09-10' })).data
+  assert.equal(moved.end_date, '2027-09-12')
+  assert.equal(moved.status, 'pending')
+  ok('requester moves a pending all-day booking, keeping its length')
+
+  await signIn('colin@test.local')
+  await client.put(`/bookings/${show.id}/approve`, {})
+  moved = (await client.patch(`/bookings/${show.id}`, { date: '2027-09-11' })).data
+  assert.equal(moved.status, 'approved')
+  assert.deepEqual(await slotsOn('2027-09-10'), [])
+  for (const date of ['2027-09-11', '2027-09-12', '2027-09-13']) assert.deepEqual(await slotsOn(date), [String(show.id)])
+  ok('controller moves an approved booking and it stays approved')
+
+  await signIn('bella@test.local')
+  assert.ok((await client.get('/notifications')).data.some((n: { message: string }) => /was moved by colin/.test(n.message)))
+  ok('requester is told')
+  await refused('requester cannot keep it approved after moving it', () =>
+    updateDoc(doc(db, 'bookings', String(show.id)), { date: '2027-09-20', end_date: '2027-09-22' }))
+  await refused('requester cannot drop to pending without giving up the time', () =>
+    updateDoc(doc(db, 'bookings', String(show.id)), { status: 'pending', date: '2027-09-20', end_date: '2027-09-22' }))
+  await refused('requester cannot release the time and stay approved', () =>
+    setDoc(doc(db, 'days', '2027-09-11'), { slots: {}, released: String(show.id) }))
+  moved = (await client.patch(`/bookings/${show.id}`, { date: '2027-09-20' })).data
+  assert.equal(moved.status, 'pending')
+  assert.equal(moved.end_date, '2027-09-22')
+  for (const date of ['2027-09-11', '2027-09-12', '2027-09-13']) assert.deepEqual(await slotsOn(date), [])
+  ok('requester moving an approved booking sends it back for approval')
+
+  // timed, approved
+  const timed = (await client.post('/bookings', { facility_id: room.id, date: '2027-10-01', start_time: '10:00', duration_slots: 2 })).data
+  await signIn('colin@test.local')
+  assert.ok((await client.get('/notifications')).data.some((n: { message: string }) => /needs approval again/.test(n.message)))
+  await client.put(`/bookings/${timed.id}/approve`, {})
+  await signIn('oscar@test.local')
+  await refused('another booker cannot move it', () => client.patch(`/bookings/${timed.id}`, { date: '2027-10-02' }), /Not your booking/)
+  await refused('another booker cannot release its time', () =>
+    setDoc(doc(db, 'days', '2027-10-01'), { slots: {}, released: String(timed.id) }))
+  await signIn('bella@test.local')
+  assert.equal((await client.patch(`/bookings/${timed.id}`, { date: '2027-10-01', start_time: '15:00' })).data.status, 'pending')
+  assert.deepEqual(await slotsOn('2027-10-01'), [])
+  ok('requester changes the time of an approved booking')
+  await refused('cannot move into the past', () => client.patch(`/bookings/${timed.id}`, { date: '2020-01-01' }), /past/)
+
+  await signIn('colin@test.local')
+  await client.put(`/bookings/${timed.id}/approve`, {})
+  const blocker = (await client.post('/bookings', { facility_id: room.id, date: '2027-10-05', start_time: '15:00', duration_slots: 2 })).data
+  await client.put(`/bookings/${blocker.id}/approve`, {})
+  await refused('controller cannot move onto an approved booking', () =>
+    client.patch(`/bookings/${timed.id}`, { date: '2027-10-05' }), /conflicts/)
 
   // ---- sign-up review
   assert.equal((await client.get('/registrations/count')).data.count, 1)

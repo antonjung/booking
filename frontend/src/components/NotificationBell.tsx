@@ -100,6 +100,7 @@ export default function NotificationBell() {
   const typeIcon = (type: string) => {
     if (type === 'booking_approved') return '✓'
     if (type === 'booking_denied') return '✗'
+    if (type === 'booking_moved') return '↔'
     return '!'
   }
 

@@ -21,6 +21,13 @@ export interface Facility {
   color?: string;
 }
 
+export interface TimeSlot {
+  id: number;
+  name: string;
+  start_time: string;
+  duration_slots: number;
+}
+
 export interface Booking {
   id: number;
   facility_id: number;
@@ -33,6 +40,9 @@ export interface Booking {
   batch_id?: string;
   date: string;
   end_date?: string | null;
+  ref?: number;
+  slot_id?: number | null;
+  slot_name?: string | null;
   all_day?: boolean;
   start_time: string;
   duration_slots: number;

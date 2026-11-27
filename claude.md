@@ -34,16 +34,32 @@ All roles can create bookings.
 - For a date, time, and duration (in 30-minute slots), for a specific facility
 - On creation, controller receives a notification
 - Controller approves or denies; booker is notified of outcome
-- Pending bookings can be rescheduled by drag-and-drop in calendar (bookers: own bookings only; controllers/admins: any)
+- Pending and approved bookings can be dragged in month, week and day view (bookers: own only; controllers/admins: any); never into the past
+- A booker moving an approved booking sends it back to pending; a controller/admin move keeps it approved and notifies the booker
+- Touch screens: press and hold, then drag (`lib/useCalendarDrag.ts`, pointer events rather than HTML drag and drop)
 - `client.patch(`/bookings/:id`)` handles reschedule (pending only)
 
 # users
 Profile: name, email, phone, organisation, contact preference (email / notification / both)
 
+# booking slots
+- Admins define named times (`timeslots/{id}`: name, start_time, duration_slots) on the Facilities screen; they apply to every facility
+- The booking form offers those, "All day" and "Choose a time" (custom is limited to 8 hours; a named slot can be longer)
+- A booking copies the slot's name and times, so editing or deleting a slot leaves existing bookings alone
+- Dragging a slot booking to another time turns it into a custom time (month view keeps the slot)
+
+# approving from the list
+- On `/bookings`, admins and controllers get an Approve button on pending bookings and pending cancellations (deny from the booking or review screen)
+
+# booking numbers
+- `ref` is the number people see (1, 2, 3…), taken from `counters/bookings` in the same transaction that creates the booking; `id` stays internal
+- Gaps are expected after deletions; bookings made before v1.5.0 have no number
+- The bookings list can be searched by number
+
 # all-day bookings
 - "All day" replaces start time and duration; stored as `all_day`, `start_time` 00:00, `duration_slots` 48 and an inclusive `end_date` (at most 31 days)
 - Blocks only the booked facility (whole-hall rule still applies), and only once approved
-- A multi-day booking cannot repeat; all-day bookings cannot be dragged to another date
+- A multi-day booking cannot repeat; dragging an all-day booking keeps its number of days
 - Date and time wording lives in `frontend/src/lib/when.ts`
 
 # facilities
@@ -69,7 +85,7 @@ Profile: name, email, phone, organisation, contact preference (email / notificat
 - Routes: `/` (Calendar), `/dashboard`, `/bookings`, `/bookings/new`, `/bookings/:id`, `/controller`, `/admin/users`, `/admin/facilities`, `/profile`
 
 # version
-Current: `v1.4.0` (shown in top navbar and login screen)
+Current: `v1.7.0` (shown in top navbar and login screen)
 
 # key files
 - `frontend/src/pages/Calendar.tsx` — main calendar with all views, drag-drop, swipe, long press

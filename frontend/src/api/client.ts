@@ -146,11 +146,34 @@ async function notifyStaff(bookingId: number, message: string) {
 
 // ---- bookings ---------------------------------------------------------------
 
+/**
+ * Saves a new booking with the next number, in one transaction so numbers are
+ * never reused. If someone else takes the number first, the rules refuse the
+ * write (as "permission denied", which Firestore does not retry), so try again.
+ */
+async function saveNumbered(booking: Row, attempts = 8): Promise<void> {
+  try {
+    await runTransaction(db, async tx => {
+      const counter = doc(db, 'counters', 'bookings')
+      booking.ref = ((await tx.get(counter)).data()?.last ?? 0) + 1
+      tx.set(counter, { last: booking.ref })
+      tx.set(doc(db, 'bookings', String(booking.id)), booking)
+    })
+  } catch (e) {
+    if (attempts <= 1 || (e as { code?: string }).code !== 'permission-denied') throw e
+    await new Promise(resolve => setTimeout(resolve, 50 + Math.random() * 250))
+    await saveNumbered(booking, attempts - 1)
+  }
+}
+
 async function createBooking(body: Row): Promise<R> {
   const { facility_id, date } = body
   const allDay = !!body.all_day
-  const start_time = allDay ? '00:00' : body.start_time
-  const duration_slots = allDay ? 48 : body.duration_slots
+  // A named slot sets the times; otherwise they come from the form
+  const slot = !allDay && body.slot_id ? await read('timeslots', body.slot_id) : null
+  if (!allDay && body.slot_id && !slot) fail('That booking slot no longer exists')
+  const start_time = allDay ? '00:00' : slot?.start_time ?? body.start_time
+  const duration_slots = allDay ? 48 : slot?.duration_slots ?? body.duration_slots
   if (!facility_id || !date || !start_time || !duration_slots)
     fail('facility_id, date, start_time, and duration_slots are required')
   const end_date = allDay ? body.end_date || date : null
@@ -169,6 +192,8 @@ async function createBooking(body: Row): Promise<R> {
     date,
     end_date,
     all_day: allDay,
+    slot_id: slot?.id ?? null,
+    slot_name: slot?.name ?? null,
     start_time,
     duration_slots,
     status: 'pending',
@@ -182,10 +207,10 @@ async function createBooking(body: Row): Promise<R> {
   }
   if (days.some(day => hasClash(day?.slots ?? {}, toSlot(booking, facility), booking.id))) fail(CLASH)
 
-  await setDoc(doc(db, 'bookings', String(booking.id)), booking)
+  await saveNumbered(booking)
   const user = await me()
   await notifyStaff(booking.id,
-    `New booking request from ${user.name} for ${facility.name} ${whenText(booking as When)}`)
+    `Booking #${booking.ref}: new request from ${user.name} for ${facility.name} ${whenText(booking as When)}`)
   return describeOne(booking.id)
 }
 
@@ -197,6 +222,7 @@ async function decide(id: number, approve: boolean, notes: string | null): Promi
     if (!['pending', 'cancellation_pending'].includes(booking.status))
       fail('Only pending or cancellation-pending bookings can be actioned')
     const cancelling = booking.status === 'cancellation_pending'
+    if (bookingDates(booking as When).length > MAX_DAYS) fail(`A booking can be at most ${MAX_DAYS} days`)
 
     const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
     const days = await readDays(tx, booking)
@@ -223,9 +249,9 @@ async function decide(id: number, approve: boolean, notes: string | null): Promi
 
   const { booking, facility, cancelling } = result
   const subject = `${facility?.name ?? ''} ${whenText(booking as When)}`
-  let message = cancelling
+  let message = (booking.ref ? `Booking #${booking.ref}: ` : '') + (cancelling
     ? `Your cancellation request for ${subject} has been ${approve ? 'approved' : 'declined'}`
-    : `Your booking for ${subject} has been ${approve ? 'approved' : 'denied'}`
+    : `Your booking for ${subject} has been ${approve ? 'approved' : 'denied'}`)
   if (notes) message += `: ${notes}`
   else if (cancelling && !approve) message += ' — the booking remains confirmed'
   await notify(booking.booker_id, id, message, approve ? 'booking_approved' : 'booking_denied')
@@ -243,25 +269,89 @@ async function requestCancellation(id: number, notes: string | null): Promise<R>
   })
   const [user, facility] = await Promise.all([me(), read('facilities', booking.facility_id)])
   await notifyStaff(id,
-    `${user.name} has requested cancellation of their booking for ${facility?.name ?? ''} ${whenText(booking as When)}`)
+    `${booking.ref ? `Booking #${booking.ref}: ` : ''}${user.name} has requested cancellation of their booking for ${facility?.name ?? ''} ${whenText(booking as When)}`)
   return { data: { message: 'Cancellation request submitted' } }
 }
 
-async function reschedule(id: number, body: Row): Promise<R> {
-  const { date, start_time } = body
-  if (!date || !start_time) fail('date and start_time are required')
+/** A date some days after another, as yyyy-mm-dd. */
+const addDays = (date: string, days: number) =>
+  new Date(Date.parse(`${date}T00:00:00Z`) + days * 86400000).toISOString().slice(0, 10)
+const daysFrom = (from: string, to: string) =>
+  Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000)
 
-  await runTransaction(db, async tx => {
+function today() {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/**
+ * Moves a booking to another date, and optionally another time. The owner of an
+ * approved booking sends it back for approval; staff moves keep it approved.
+ */
+async function reschedule(id: number, body: Row): Promise<R> {
+  const { date } = body
+  if (!date) fail('date is required')
+  if (date < today()) fail('A booking cannot be moved into the past')
+  const user = await me()
+  const staff = isStaff(user)
+
+  const result = await runTransaction(db, async tx => {
     const ref = doc(db, 'bookings', String(id))
     const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
-    if (booking.status !== 'pending') fail('Only pending bookings can be rescheduled')
-    if (booking.all_day) fail('All-day bookings cannot be moved. Delete it and make a new request.')
+    if (!['pending', 'approved'].includes(booking.status)) fail('Only pending or approved bookings can be moved')
+    if (!staff && booking.booker_id !== user.id) fail('Not your booking')
+
+    const start_time = booking.all_day ? '00:00' : body.start_time || booking.start_time
+    const end_date = booking.all_day ? addDays(date, daysFrom(booking.date, lastDate(booking as When))) : null
+    const moved: Row = { ...booking, date, start_time, end_date }
+    // Moved to a different time, it is no longer the named slot
+    const leftSlot = start_time !== booking.start_time ? { slot_id: null, slot_name: null } : {}
+    Object.assign(moved, leftSlot)
+
+    const approved = booking.status === 'approved'
+    const needsApproval = approved && !staff
     const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
       ?? fail('Facility not found')
-    const day = (await tx.get(doc(db, 'days', date))).data()
-    if (hasClash(day?.slots ?? {}, toSlot({ ...booking, start_time }, facility), id)) fail(CLASH)
-    tx.update(ref, { date, start_time, updated_at: now() })
+    const slot = toSlot(moved, facility)
+    const oldDays = approved ? await readDays(tx, booking) : []
+    const newDays = await readDays(tx, moved)
+    if (newDays.some(day => hasClash(day.slots, slot, id))) fail(CLASH)
+
+    if (needsApproval) {
+      // Give up the old time; `released` tells the rules which entry was removed
+      for (const day of oldDays) {
+        if (!day.slots[String(id)]) continue
+        delete day.slots[String(id)]
+        tx.set(day.ref, { slots: day.slots, released: String(id) })
+      }
+    } else if (approved) {
+      const changed = new Map(oldDays.map(day => [day.ref.path, day]))
+      changed.forEach(day => delete day.slots[String(id)])
+      for (const day of newDays) {
+        const entry = changed.get(day.ref.path) ?? day
+        entry.slots[String(id)] = slot
+        changed.set(day.ref.path, entry)
+      }
+      changed.forEach(day => tx.set(day.ref, { slots: day.slots }))
+    }
+
+    tx.update(ref, {
+      date, start_time, ...leftSlot,
+      ...(booking.all_day ? { end_date } : {}),
+      ...(needsApproval ? { status: 'pending' } : {}),
+      updated_at: now(),
+    })
+    return { moved, facility, needsApproval }
   })
+
+  const { moved, facility, needsApproval } = result
+  const number = moved.ref ? `Booking #${moved.ref}: ` : ''
+  const target = `${facility.name} ${whenText(moved as When)}`
+  if (needsApproval) {
+    await notifyStaff(id, `${number}${user.name} moved an approved booking to ${target}. It needs approval again.`)
+  } else if (moved.booker_id !== user.id) {
+    await notify(moved.booker_id, id, `${number}your booking was moved by ${user.name} to ${target}`, 'booking_moved')
+  }
   return describeOne(id)
 }
 
@@ -281,6 +371,16 @@ async function removeBooking(id: number): Promise<R> {
     tx.delete(ref)
   })
   return { data: { message: 'Booking cancelled' } }
+}
+
+// ---- booking slots ----------------------------------------------------------
+
+async function saveTimeSlot(id: number, body: Row): Promise<R> {
+  const name = text(body.name) ?? fail('Give the slot a name')
+  const data = { id, name, start_time: body.start_time, duration_slots: body.duration_slots }
+  if (!(data.duration_slots >= 1)) fail('The end time must be after the start time')
+  await setDoc(doc(db, 'timeslots', String(id)), data)
+  return { data }
 }
 
 // ---- users ------------------------------------------------------------------
@@ -423,6 +523,7 @@ async function handleGet(url: string): Promise<R> {
     const filters: QueryConstraint[] = []
     const date = params.get('date')
     if (params.get('status')) filters.push(where('status', '==', params.get('status')))
+    if (params.get('ref')) filters.push(where('ref', '==', Number(params.get('ref'))))
     if (params.get('facility_id')) filters.push(where('facility_id', '==', Number(params.get('facility_id'))))
     let rows: Row[]
     if (date) {
@@ -439,6 +540,10 @@ async function handleGet(url: string): Promise<R> {
     return { data: await describe(rows) }
   }
 
+  if (path === '/timeslots') {
+    const rows = await list('timeslots')
+    return { data: rows.sort((a, b) => a.start_time.localeCompare(b.start_time) || byName(a, b)) }
+  }
   if (path === '/facilities') return { data: (await list('facilities', where('active', '==', true))).sort(byName) }
   if (path === '/facilities/all') return { data: (await list('facilities')).sort(byName) }
   if (path === '/users') return { data: (await list('users')).filter(u => !u.disabled).sort(byName) }
@@ -470,6 +575,7 @@ async function handleGet(url: string): Promise<R> {
 async function handlePost(url: string, body: Row = {}): Promise<R> {
   if (url === '/bookings') return createBooking(body)
   if (url === '/users') return createUser(body)
+  if (url === '/timeslots') return saveTimeSlot(newId(), body)
   if (url === '/facilities') {
     const id = newId()
     const data = { active: true, is_whole_hall: false, ...clean(body), id, created_at: now() }
@@ -491,6 +597,9 @@ async function handlePut(url: string, body: Row = {}): Promise<R> {
 
   m = url.match(/^\/users\/(.+)$/)
   if (m) return editUser(m[1], body)
+
+  m = url.match(/^\/timeslots\/(\d+)$/)
+  if (m) return saveTimeSlot(Number(m[1]), body)
 
   if (url === '/notifications/read-all') {
     const unread = (await myNotifications()).filter(n => !n.read).slice(0, 500)
@@ -527,6 +636,12 @@ async function handleDelete(url: string): Promise<R> {
 
   m = url.match(/^\/users\/(.+)$/)
   if (m) return removeUser(m[1])
+
+  m = url.match(/^\/timeslots\/(\d+)$/)
+  if (m) {
+    await deleteDoc(doc(db, 'timeslots', m[1]))
+    return { data: { message: 'Slot deleted' } }
+  }
 
   m = url.match(/^\/facilities\/(\d+)$/)
   if (m) {

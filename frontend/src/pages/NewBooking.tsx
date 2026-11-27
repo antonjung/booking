@@ -1,9 +1,9 @@
 import { useState, useEffect, FormEvent, useMemo } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import client from '../api/client'
-import { Booking, Facility } from '../types'
+import { Booking, Facility, TimeSlot } from '../types'
 import { useAuth } from '../contexts/AuthContext'
-import { datesBetween, lastDate, MAX_DAYS } from '../lib/when'
+import { datesBetween, lastDate, slotEnd, MAX_DAYS } from '../lib/when'
 
 type RepeatType = 'none' | 'weekly' | 'fortnightly' | 'monthly-date' | 'monthly-weekday' | 'custom'
 type RepeatEndType = 'count' | 'until'
@@ -111,9 +111,15 @@ export default function NewBooking() {
   const [facilities, setFacilities] = useState<Facility[]>([])
   const [facilityId, setFacilityId] = useState('')
   const [date, setDate] = useState(searchParams.get('date') ?? '')
-  const [startTime, setStartTime] = useState('09:00')
-  const [durationSlots, setDurationSlots] = useState(2)
-  const [allDay, setAllDay] = useState(false)
+  const [customStart, setCustomStart] = useState('09:00')
+  const [customDuration, setCustomDuration] = useState(2)
+  // A slot id, 'allday' or 'custom'
+  const [when, setWhen] = useState('custom')
+  const [slots, setSlots] = useState<TimeSlot[]>([])
+  const slot = slots.find(s => String(s.id) === when)
+  const allDay = when === 'allday'
+  const startTime = slot?.start_time ?? customStart
+  const durationSlots = slot?.duration_slots ?? customDuration
   const [endDate, setEndDate] = useState('')
   const [organisation, setOrganisation] = useState('')
   const [notes, setNotes] = useState('')
@@ -135,6 +141,10 @@ export default function NewBooking() {
 
   useEffect(() => {
     client.get('/facilities').then(r => setFacilities(r.data)).catch(() => {})
+    client.get('/timeslots').then(r => {
+      setSlots(r.data)
+      if (r.data.length) setWhen(current => (current === 'custom' ? String(r.data[0].id) : current))
+    }).catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -196,6 +206,7 @@ export default function NewBooking() {
     const payload = {
       facility_id: parseInt(facilityId),
       all_day: allDay,
+      slot_id: slot?.id,
       end_date: multiDay ? endDate : undefined,
       start_time: startTime,
       duration_slots: durationSlots,
@@ -241,7 +252,7 @@ export default function NewBooking() {
   }
 
   const isRepeating = !multiDay && repeatType !== 'none'
-  const timeText = allDay ? 'all day' : `${startTime}–${endTime}`
+  const timeText = allDay ? 'all day' : slot ? `${slot.name} (${startTime}–${endTime})` : `${startTime}–${endTime}`
 
   return (
     <div className="max-w-xl mx-auto space-y-6">
@@ -306,29 +317,37 @@ export default function NewBooking() {
               className="input" required />
           </div>
 
-          <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
-            <input type="checkbox" checked={allDay} onChange={e => setAllDay(e.target.checked)} className="h-4 w-4" />
-            All day
-          </label>
+          <div>
+            <label className="label">Booking slot *</label>
+            <select value={when} onChange={e => setWhen(e.target.value)} className="input">
+              {slots.map(s => (
+                <option key={s.id} value={s.id}>{s.name} ({s.start_time}–{slotEnd(s)})</option>
+              ))}
+              <option value="allday">All day</option>
+              <option value="custom">Choose a time</option>
+            </select>
+          </div>
 
-          {allDay ? (
+          {allDay && (
             <div>
               <label className="label">End Date</label>
               <input type="date" value={endDate} min={date || today}
                 onChange={e => setEndDate(e.target.value)} className="input" />
               <p className="text-xs text-gray-500 mt-1">Leave blank for a single day.</p>
             </div>
-          ) : (
+          )}
+
+          {when === 'custom' && (
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label className="label">Start Time *</label>
-              <select value={startTime} onChange={e => setStartTime(e.target.value)} className="input" required>
+              <select value={startTime} onChange={e => setCustomStart(e.target.value)} className="input" required>
                 {timeSlots.map(t => <option key={t} value={t}>{t}</option>)}
               </select>
             </div>
             <div>
               <label className="label">Duration *</label>
-              <select value={durationSlots} onChange={e => setDurationSlots(parseInt(e.target.value))} className="input" required>
+              <select value={durationSlots} onChange={e => setCustomDuration(parseInt(e.target.value))} className="input" required>
                 {Array.from({ length: 16 }, (_, i) => i + 1).map(s => (
                   <option key={s} value={s}>{slotsToLabel(s)}</option>
                 ))}

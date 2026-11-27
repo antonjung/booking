@@ -9,6 +9,7 @@ export interface When {
   all_day?: boolean
   start_time: string
   end_time?: string
+  slot_name?: string | null
   duration_slots: number
 }
 
@@ -34,7 +35,18 @@ const shortDate = (d: string) =>
 export const untilLabel = (b: Pick<When, 'date' | 'end_date'>) =>
   lastDate(b) > b.date ? ` – ${shortDate(lastDate(b))}` : ''
 
-export const timeRange = (b: When) => (b.all_day ? 'All day' : `${b.start_time} – ${b.end_time ?? '?'}`)
+export function timeRange(b: When): string {
+  if (b.all_day) return 'All day'
+  const times = `${b.start_time} – ${b.end_time ?? '?'}`
+  return b.slot_name ? `${b.slot_name} (${times})` : times
+}
+
+/** End time of a booking slot, e.g. 13:00. */
+export function slotEnd(s: { start_time: string; duration_slots: number }): string {
+  const [h, m] = s.start_time.split(':').map(Number)
+  const end = h * 60 + m + s.duration_slots * 30
+  return `${String(Math.floor(end / 60)).padStart(2, '0')}:${String(end % 60).padStart(2, '0')}`
+}
 
 export function durationLabel(b: When): string {
   if (b.all_day) {
@@ -49,6 +61,6 @@ export function durationLabel(b: When): string {
 
 /** For notification messages. */
 export function whenText(b: When): string {
-  if (!b.all_day) return `on ${b.date} at ${b.start_time}`
+  if (!b.all_day) return b.slot_name ? `on ${b.date} (${b.slot_name}, ${b.start_time})` : `on ${b.date} at ${b.start_time}`
   return lastDate(b) > b.date ? `from ${b.date} to ${lastDate(b)} (all day)` : `on ${b.date} (all day)`
 }

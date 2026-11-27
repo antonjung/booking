@@ -109,7 +109,7 @@ function BulkReviewModal({ bookings, onClose, onSubmit }: {
               <div className="flex items-center gap-3">
                 <span className="text-gray-400 text-xs w-5 text-right flex-shrink-0">{i + 1}.</span>
                 <div className="flex-1 min-w-0">
-                  <div className="font-medium text-sm text-gray-900">{format(new Date(b.date), 'EEEE d MMM yyyy')}{untilLabel(b)}</div>
+                  <div className="font-medium text-sm text-gray-900">{b.ref ? `#${b.ref} · ` : ''}{format(new Date(b.date), 'EEEE d MMM yyyy')}{untilLabel(b)}</div>
                   <div className="text-xs text-gray-400">{timeRange(b)} · {durationLabel(b)}</div>
                 </div>
                 <div className="flex items-center gap-1 flex-shrink-0">
@@ -225,7 +225,7 @@ function BookingRow({ booking, onAction }: { booking: Booking; onAction: ActionF
         <div className="flex flex-wrap gap-4 items-start justify-between">
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-semibold text-gray-900">{booking.facility_name}</span>
+              <span className="font-semibold text-gray-900">{booking.ref ? `#${booking.ref} ` : ''}{booking.facility_name}</span>
               <span className="text-gray-400">·</span>
               <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}{untilLabel(booking)}</span>
               <span className="text-sm font-mono text-gray-600">{timeRange(booking)}</span>
@@ -288,7 +288,7 @@ function CancellationRow({ booking, onAction }: { booking: Booking; onAction: Ac
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="badge-cancellation-pending">Cancel Pending</span>
-              <span className="font-semibold text-gray-900">{booking.facility_name}</span>
+              <span className="font-semibold text-gray-900">{booking.ref ? `#${booking.ref} ` : ''}{booking.facility_name}</span>
               <span className="text-gray-400">·</span>
               <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}{untilLabel(booking)}</span>
               <span className="text-sm font-mono text-gray-600">{timeRange(booking)}</span>

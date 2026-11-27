@@ -27,6 +27,7 @@ export default function BookingsList() {
   const [cancelConfirm, setCancelConfirm] = useState<number | null>(null)
   const [cancelRequestId, setCancelRequestId] = useState<number | null>(null)
 
+  const [filterRef, setFilterRef] = useState('')
   const [filterDate, setFilterDate] = useState('')
   const [filterStatus, setFilterStatus] = useState('')
   const [filterFacility, setFilterFacility] = useState('')
@@ -35,9 +36,14 @@ export default function BookingsList() {
     setLoading(true)
     try {
       const params = new URLSearchParams()
-      if (filterDate) params.set('date', filterDate)
-      if (filterStatus) params.set('status', filterStatus)
-      if (filterFacility) params.set('facility_id', filterFacility)
+      if (filterRef) {
+        // A booking number identifies one booking, so the other filters are ignored
+        params.set('ref', filterRef)
+      } else {
+        if (filterDate) params.set('date', filterDate)
+        if (filterStatus) params.set('status', filterStatus)
+        if (filterFacility) params.set('facility_id', filterFacility)
+      }
 
       const res = await client.get(`/bookings?${params.toString()}`)
       setBookings(res.data)
@@ -54,7 +60,7 @@ export default function BookingsList() {
 
   useEffect(() => {
     loadBookings()
-  }, [filterDate, filterStatus, filterFacility])
+  }, [filterRef, filterDate, filterStatus, filterFacility])
 
   const handleCancel = async (id: number) => {
     try {
@@ -65,6 +71,37 @@ export default function BookingsList() {
       alert((err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Failed to cancel booking')
     }
   }
+
+  // Admins and controllers can approve without opening the booking
+  const isStaff = user?.role === 'admin' || user?.role === 'controller'
+  const [approving, setApproving] = useState<number | null>(null)
+
+  const handleApprove = async (id: number) => {
+    setApproving(id)
+    try {
+      await client.put(`/bookings/${id}/approve`, {})
+    } catch (err: unknown) {
+      alert((err as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Failed to approve booking')
+    }
+    // Refresh in place: the spinner of loadBookings would lose the scroll position
+    const params = new URLSearchParams()
+    if (filterRef) params.set('ref', filterRef)
+    else {
+      if (filterDate) params.set('date', filterDate)
+      if (filterStatus) params.set('status', filterStatus)
+      if (filterFacility) params.set('facility_id', filterFacility)
+    }
+    await client.get(`/bookings?${params.toString()}`).then(r => setBookings(r.data)).catch(() => {})
+    setApproving(null)
+  }
+
+  const approveButton = (b: Booking) =>
+    isStaff && (b.status === 'pending' || b.status === 'cancellation_pending') && (
+      <button type="button" onClick={() => handleApprove(b.id)} disabled={approving !== null}
+        className="btn-primary btn-sm">
+        {approving === b.id ? 'Approving…' : b.status === 'pending' ? 'Approve' : 'Approve cancellation'}
+      </button>
+    )
 
   const handleCancelRequest = async (id: number) => {
     try {
@@ -77,6 +114,7 @@ export default function BookingsList() {
   }
 
   const clearFilters = () => {
+    setFilterRef('')
     setFilterDate('')
     setFilterStatus('')
     setFilterFacility('')
@@ -96,6 +134,17 @@ export default function BookingsList() {
       {/* Filters */}
       <div className="card py-4">
         <div className="flex flex-wrap gap-3 items-end">
+          <div>
+            <label className="label">Booking number</label>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={filterRef}
+              onChange={e => setFilterRef(e.target.value.replace(/\D/g, ''))}
+              className="input w-36"
+              placeholder="e.g. 12"
+            />
+          </div>
           <div>
             <label className="label">Date</label>
             <input
@@ -123,7 +172,7 @@ export default function BookingsList() {
               ))}
             </select>
           </div>
-          {(filterDate || filterStatus || filterFacility) && (
+          {(filterRef || filterDate || filterStatus || filterFacility) && (
             <button onClick={clearFilters} className="btn-secondary">
               Clear filters
             </button>
@@ -150,6 +199,7 @@ export default function BookingsList() {
             <table className="w-full text-sm">
               <thead className="bg-gray-50 border-b border-gray-200">
                 <tr>
+                  <th className="text-left px-4 py-3 text-gray-600 font-medium">No.</th>
                   <th className="text-left px-4 py-3 text-gray-600 font-medium">Date & Time</th>
                   <th className="text-left px-4 py-3 text-gray-600 font-medium">Facility</th>
                   <th className="text-left px-4 py-3 text-gray-600 font-medium">Duration</th>
@@ -161,6 +211,7 @@ export default function BookingsList() {
               <tbody className="divide-y divide-gray-100">
                 {bookings.map(b => (
                   <tr key={b.id} className="hover:bg-gray-50">
+                    <td className="px-4 py-3 text-gray-500">{b.ref ? `#${b.ref}` : '—'}</td>
                     <td className="px-4 py-3">
                       <div className="font-medium">{format(new Date(b.date), 'd MMM yyyy')}{untilLabel(b)}</div>
                       <div className="text-gray-500 font-mono text-xs">{timeRange(b)}</div>
@@ -179,6 +230,7 @@ export default function BookingsList() {
                     <td className="px-4 py-3 text-right">
                       <div className="flex items-center justify-end gap-2">
                         <Link to={`/bookings/${b.id}`} className="btn-secondary btn-sm">View</Link>
+                        {approveButton(b)}
                         {b.status === 'pending' && b.booker_id === user?.id && (
                           cancelConfirm === b.id ? (
                             <>
@@ -210,18 +262,21 @@ export default function BookingsList() {
           {/* Mobile cards */}
           <div className="sm:hidden divide-y divide-gray-100">
             {bookings.map(b => (
-              <Link key={b.id} to={`/bookings/${b.id}`} className="block p-4 hover:bg-gray-50">
+              <div key={b.id}>
+              <Link to={`/bookings/${b.id}`} className="block p-4 hover:bg-gray-50">
                 <div className="flex justify-between items-start">
                   <div>
                     <p className="font-medium text-gray-900">{b.facility_name}</p>
                     <p className="text-sm text-gray-500">
-                      {format(new Date(b.date), 'd MMM yyyy')}{untilLabel(b)} · {b.all_day ? 'All day' : b.start_time} · {durationLabel(b)}
+                      {b.ref ? `#${b.ref} · ` : ''}{format(new Date(b.date), 'd MMM yyyy')}{untilLabel(b)} · {b.all_day ? 'All day' : b.start_time} · {durationLabel(b)}
                     </p>
                     <p className="text-xs text-gray-400 mt-1">{b.booker_name}</p>
                   </div>
                   <StatusBadge status={b.status} />
                 </div>
               </Link>
+              {approveButton(b) && <div className="px-4 pb-3 flex justify-end">{approveButton(b)}</div>}
+              </div>
             ))}
           </div>
         </div>

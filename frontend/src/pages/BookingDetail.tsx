@@ -132,7 +132,7 @@ export default function BookingDetail() {
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
           </svg>
         </button>
-        <h1>Booking #{booking.id}</h1>
+        <h1>{booking.ref ? `Booking #${booking.ref}` : 'Booking'}</h1>
         <StatusBadge status={booking.status} />
       </div>
 
@@ -142,6 +142,7 @@ export default function BookingDetail() {
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <InfoField label="Facility" value={booking.facility_name} />
           <InfoField label="Date" value={format(new Date(booking.date), 'EEEE, d MMMM yyyy') + untilLabel(booking)} />
+          {booking.slot_name && <InfoField label="Booking slot" value={booking.slot_name} />}
           <InfoField label="Start Time" value={booking.all_day ? 'All day' : booking.start_time} />
           <InfoField label="End Time" value={booking.all_day ? 'All day' : booking.end_time || '—'} />
           <InfoField label="Duration" value={durationLabel(booking)} />

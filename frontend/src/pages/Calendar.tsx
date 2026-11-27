@@ -3,12 +3,13 @@ import { useNavigate, useLocation } from 'react-router-dom'
 import {
   format, startOfMonth, endOfMonth, startOfWeek, endOfWeek,
   eachDayOfInterval, addMonths, subMonths, addWeeks, subWeeks,
-  addDays, subDays, isSameMonth, isSameDay, parseISO,
+  addDays, subDays, isSameMonth, isSameDay, parseISO, differenceInCalendarDays,
 } from 'date-fns'
 import client from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 import { Booking, Facility } from '../types'
-import { bookingDates, timeRange, durationLabel, untilLabel } from '../lib/when'
+import { bookingDates, lastDate, timeRange, durationLabel, untilLabel } from '../lib/when'
+import { useCalendarDrag, CalendarDrag, Drop } from '../lib/useCalendarDrag'
 
 type View = 'month' | 'week' | 'day' | 'list'
 
@@ -173,10 +174,11 @@ export default function Calendar() {
   const onNewBooking = (date?: string) =>
     navigate(date ? `/bookings/new?date=${date}` : '/bookings/new')
 
+  // Requesters can move their own bookings; admins and controllers any booking
   const canDrag = (b: Booking) => {
-    if (b.status !== 'pending' || b.all_day) return false
-    if (user?.role === 'booker') return b.booker_id === user.id
-    return true
+    if (b.status !== 'pending' && b.status !== 'approved') return false
+    if (lastDate(b) < format(new Date(), 'yyyy-MM-dd')) return false
+    return user?.role !== 'booker' || b.booker_id === user.id
   }
 
   const handleCancel = async (bookingId: number) => {
@@ -201,15 +203,29 @@ export default function Calendar() {
     }
   }
 
-  const handleReschedule = async (bookingId: number, newDate: string, newTime: string) => {
+  const handleDrop = async (b: Booking, fromDate: string, drop: Drop) => {
+    // A booking over several days moves by as many days as the part that was dragged
+    const shift = differenceInCalendarDays(parseISO(drop.date), parseISO(fromDate))
+    const date = format(addDays(parseISO(b.date), shift), 'yyyy-MM-dd')
+    // Only a time grid sets a new time; month view and the all-day strip keep it
+    const time = drop.slotPx && !b.all_day ? yToTime(drop.gridY!, drop.slotPx) : b.start_time
+    if (date === b.date && time === b.start_time) return
+
+    if (b.status === 'approved') {
+      const when = `${format(parseISO(date), 'EEE d MMM')}${b.all_day ? '' : ` at ${time}`}`
+      const warning = user?.role === 'booker' ? ' It will need to be approved again.' : ''
+      if (!confirm(`Move this approved booking to ${when}?${warning}`)) return
+    }
     try {
-      await client.patch(`/bookings/${bookingId}`, { date: newDate, start_time: newTime })
+      await client.patch(`/bookings/${b.id}`, { date, start_time: time })
       await loadBookings()
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
       alert(msg || 'Failed to reschedule booking')
     }
   }
+
+  const drag = useCalendarDrag(canDrag, handleDrop)
 
   const handleTouchStart = (e: React.TouchEvent) => {
     touchStartX.current = e.touches[0].clientX
@@ -283,6 +299,15 @@ export default function Calendar() {
         </div>
       </div>
 
+      {drag.ghost && (
+        <div
+          className="fixed z-50 pointer-events-none bg-primary-700 text-white text-xs font-medium rounded px-2 py-1 shadow-lg -translate-x-1/2 -translate-y-full"
+          style={{ left: drag.ghost.x, top: drag.ghost.y - 12 }}
+        >
+          {drag.ghost.label}
+        </div>
+      )}
+
       {selectedBooking && (
         <BookingPopup
           booking={selectedBooking}
@@ -315,6 +340,7 @@ export default function Calendar() {
               todayMidnight={todayMidnight}
               onBookingClick={onBookingClick}
               onNewBooking={onNewBooking}
+              drag={drag}
             />
           )}
           {view === 'week' && (
@@ -325,8 +351,7 @@ export default function Calendar() {
               todayMidnight={todayMidnight}
               onBookingClick={onBookingClick}
               onNewBooking={onNewBooking}
-              canDrag={canDrag}
-              onReschedule={handleReschedule}
+              drag={drag}
             />
           )}
           {view === 'day' && (
@@ -335,8 +360,7 @@ export default function Calendar() {
               bookingsByDate={bookingsByDate}
               facilities={facilities}
               onBookingClick={onBookingClick}
-              canDrag={canDrag}
-              onReschedule={handleReschedule}
+              drag={drag}
             />
           )}
           {view === 'list' && (
@@ -362,6 +386,8 @@ export default function Calendar() {
     </div>
   )
 }
+
+const DRAGGABLE = 'cursor-grab active:cursor-grabbing select-none [-webkit-touch-callout:none]'
 
 // ─── Time grid helpers ────────────────────────────────────────────────────────
 
@@ -394,29 +420,27 @@ function GridLines({ slotPx = SLOT_PX }: { slotPx?: number }) {
   )
 }
 
-function BookingBlock({ b, facilities, onClick, isDraggable, onDragStart, onDragEnd, slotPx = SLOT_PX }: {
+function BookingBlock({ b, date, facilities, onClick, drag, slotPx = SLOT_PX }: {
   b: Booking
+  date: string
   facilities: Facility[]
   onClick: () => void
-  isDraggable?: boolean
-  onDragStart?: (e: React.DragEvent) => void
-  onDragEnd?: () => void
+  drag: CalendarDrag
   slotPx?: number
 }) {
   const totalHeight = (HOUR_END - HOUR_START) * 2 * slotPx
   const { top, height } = bookingPos(b, slotPx)
   if (top >= totalHeight) return null
   const color = getFacilityColor(b.facility_id, facilities)
+  const handle = drag.handle(b, date)
 
   return (
     <div
-      draggable={isDraggable}
-      onDragStart={isDraggable ? onDragStart : undefined}
-      onDragEnd={isDraggable ? onDragEnd : undefined}
+      {...handle}
       onClick={onClick}
       title={`${b.facility_name} · ${timeRange(b)} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
       style={{ top, height, backgroundColor: color, opacity: b.status === 'pending' ? 0.7 : 1 }}
-      className={`absolute left-0.5 right-0.5 rounded overflow-hidden z-10 shadow-sm hover:opacity-90 ${isDraggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'}`}
+      className={`absolute left-0.5 right-0.5 rounded overflow-hidden z-10 shadow-sm hover:opacity-90 ${'onPointerDown' in handle ? DRAGGABLE : 'cursor-pointer'}`}
     >
       {height >= slotPx * 2 && (
         <span className="text-white text-[9px] leading-none px-0.5 pt-0.5 block truncate">
@@ -427,7 +451,9 @@ function BookingBlock({ b, facilities, onClick, isDraggable, onDragStart, onDrag
   )
 }
 
-function AllDayChip({ b, facilities, onClick, label }: {
+function AllDayChip({ b, facilities, onClick, label, date, drag }: {
+  date: string
+  drag: CalendarDrag
   b: Booking
   facilities: Facility[]
   onClick: () => void
@@ -435,10 +461,11 @@ function AllDayChip({ b, facilities, onClick, label }: {
 }) {
   return (
     <div
+      {...drag.handle(b, date)}
       onClick={onClick}
       title={`${b.facility_name} · All day · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
       style={{ backgroundColor: getFacilityColor(b.facility_id, facilities), opacity: b.status === 'pending' ? 0.7 : 1 }}
-      className="rounded text-white text-xs px-1 py-0.5 truncate cursor-pointer hover:opacity-90"
+      className={`rounded text-white text-xs px-1 py-0.5 truncate hover:opacity-90 ${drag.handle(b, date).onPointerDown ? DRAGGABLE : 'cursor-pointer'}`}
     >
       {label ?? displayOrg(b)}
     </div>
@@ -447,7 +474,8 @@ function AllDayChip({ b, facilities, onClick, label }: {
 
 // ─── Month view ───────────────────────────────────────────────────────────────
 
-function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onBookingClick, onNewBooking }: {
+function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onBookingClick, onNewBooking, drag }: {
+  drag: CalendarDrag
   currentDate: Date
   bookingsByDate: Record<string, Booking[]>
   facilities: Facility[]
@@ -488,6 +516,7 @@ function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onB
             return (
               <div
                 key={key}
+                data-drop-date={key}
                 onTouchStart={bookable ? () => { lpTimer.current = setTimeout(() => onNewBooking(key), 1000) } : undefined}
                 onTouchMove={() => { if (lpTimer.current) { clearTimeout(lpTimer.current); lpTimer.current = null } }}
                 onTouchEnd={() => { if (lpTimer.current) { clearTimeout(lpTimer.current); lpTimer.current = null } }}
@@ -497,6 +526,7 @@ function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onB
                   isLastCol ? 'border-r-0' : '',
                   !inMonth ? 'bg-gray-50/70' : isPast ? 'bg-gray-50/40' : 'bg-white',
                   bookable ? 'cursor-pointer hover:bg-primary-50/60 transition-colors' : '',
+                  drag.ghost?.over === key ? '!bg-primary-100' : '',
                 ].filter(Boolean).join(' ')}
               >
                 <div className={[
@@ -511,10 +541,11 @@ function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onB
                     return (
                       <div
                         key={b.id}
+                        {...drag.handle(b, key)}
                         onClick={e => { e.stopPropagation(); onBookingClick(b.id) }}
                         title={`${b.facility_name} · ${timeRange(b)} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
                         style={{ backgroundColor: color, opacity: b.status === 'pending' ? 0.5 : 1 }}
-                        className="h-6 rounded cursor-pointer hover:opacity-80 transition-opacity flex items-center px-1.5 overflow-hidden"
+                        className={`h-6 rounded hover:opacity-80 transition-opacity flex items-center px-1.5 overflow-hidden ${drag.handle(b, key).onPointerDown ? DRAGGABLE : 'cursor-pointer'}`}
                       >
                         <span className="text-white text-xs truncate leading-none">
                           {displayOrg(b)}
@@ -542,32 +573,21 @@ function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onB
 
 // ─── Week view ────────────────────────────────────────────────────────────────
 
-function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBookingClick, onNewBooking, canDrag, onReschedule }: {
+function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBookingClick, onNewBooking, drag }: {
   currentDate: Date
   bookingsByDate: Record<string, Booking[]>
   facilities: Facility[]
   todayMidnight: Date
   onBookingClick: (id: number) => void
   onNewBooking: (date: string) => void
-  canDrag: (b: Booking) => boolean
-  onReschedule: (bookingId: number, newDate: string, newTime: string) => void
+  drag: CalendarDrag
 }) {
-  const [dropTarget, setDropTarget] = useState<string | null>(null)
   const lpTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const weekDays = useMemo(() => {
     const start = startOfWeek(currentDate, { weekStartsOn: 1 })
     return Array.from({ length: 7 }, (_, i) => addDays(start, i))
   }, [currentDate])
-
-  const handleDrop = (e: React.DragEvent, dayKey: string) => {
-    e.preventDefault()
-    setDropTarget(null)
-    const bookingId = parseInt(e.dataTransfer.getData('bookingId'))
-    if (!bookingId) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    onReschedule(bookingId, dayKey, yToTime(e.clientY - rect.top, WEEK_SLOT_PX))
-  }
 
   return (
     <div className="card p-0 overflow-hidden">
@@ -602,9 +622,9 @@ function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBo
         <div className="grid border-b border-gray-200" style={{ gridTemplateColumns: '56px repeat(7, 1fr)' }}>
           <div className="border-r border-gray-200 bg-gray-50 text-[10px] text-gray-400 text-right pr-2 py-1">All day</div>
           {weekDays.map(day => (
-            <div key={format(day, 'yyyy-MM-dd')} className="border-l border-gray-200 p-0.5 space-y-0.5 min-w-0">
+            <div key={format(day, 'yyyy-MM-dd')} data-drop-date={format(day, 'yyyy-MM-dd')} className="border-l border-gray-200 p-0.5 space-y-0.5 min-w-0">
               {(bookingsByDate[format(day, 'yyyy-MM-dd')] || []).filter(b => b.all_day).map(b => (
-                <AllDayChip key={b.id} b={b} facilities={facilities} onClick={() => onBookingClick(b.id)} />
+                <AllDayChip key={b.id} b={b} date={format(day, 'yyyy-MM-dd')} drag={drag} facilities={facilities} onClick={() => onBookingClick(b.id)} />
               ))}
             </div>
           ))}
@@ -618,26 +638,24 @@ function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBo
           const key = format(day, 'yyyy-MM-dd')
           const dayBookings = bookingsByDate[key] || []
           const isToday = isSameDay(day, new Date())
-          const isDropTarget = dropTarget === key
+          const isDropTarget = drag.ghost?.over === key
           return (
             <div
               key={key}
               className={`relative border-l border-gray-200 transition-colors ${isToday ? 'bg-primary-50/20' : ''} ${isDropTarget ? 'bg-primary-100/50' : ''}`}
-              onDragOver={e => { e.preventDefault(); setDropTarget(key) }}
-              onDragLeave={() => setDropTarget(null)}
-              onDrop={e => handleDrop(e, key)}
+              data-drop-date={key}
+              data-slot-px={WEEK_SLOT_PX}
             >
               <GridLines slotPx={WEEK_SLOT_PX} />
               {dayBookings.filter(b => !b.all_day).map(b => (
                 <BookingBlock
                   key={b.id}
                   b={b}
+                  date={key}
+                  drag={drag}
                   facilities={facilities}
                   onClick={() => onBookingClick(b.id)}
                   slotPx={WEEK_SLOT_PX}
-                  isDraggable={canDrag(b)}
-                  onDragStart={e => e.dataTransfer.setData('bookingId', String(b.id))}
-                  onDragEnd={() => setDropTarget(null)}
                 />
               ))}
             </div>
@@ -650,45 +668,33 @@ function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBo
 
 // ─── Day view ─────────────────────────────────────────────────────────────────
 
-function DayView({ currentDate, bookingsByDate, facilities, onBookingClick, canDrag, onReschedule }: {
+function DayView({ currentDate, bookingsByDate, facilities, onBookingClick, drag }: {
   currentDate: Date
   bookingsByDate: Record<string, Booking[]>
   facilities: Facility[]
   onBookingClick: (id: number) => void
-  canDrag: (b: Booking) => boolean
-  onReschedule: (bookingId: number, newDate: string, newTime: string) => void
+  drag: CalendarDrag
 }) {
-  const [isDragOver, setIsDragOver] = useState(false)
   const key = format(currentDate, 'yyyy-MM-dd')
   const dayBookings = bookingsByDate[key] || []
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault()
-    setIsDragOver(false)
-    const bookingId = parseInt(e.dataTransfer.getData('bookingId'))
-    if (!bookingId) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    onReschedule(bookingId, key, yToTime(e.clientY - rect.top))
-  }
 
   return (
     <div className="card p-0 overflow-hidden">
       {dayBookings.some(b => b.all_day) && (
         <div className="p-2 space-y-1 border-b border-gray-200">
           {dayBookings.filter(b => b.all_day).map(b => (
-            <AllDayChip key={b.id} b={b} facilities={facilities} onClick={() => onBookingClick(b.id)}
+            <AllDayChip key={b.id} date={key} drag={drag} b={b} facilities={facilities} onClick={() => onBookingClick(b.id)}
               label={`${b.facility_name} · All day · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`} />
           ))}
         </div>
       )}
-      <div className="overflow-y-auto" style={{ maxHeight: '70vh' }}>
+      <div className="overflow-y-auto" data-drag-scroll style={{ maxHeight: '70vh' }}>
         <div style={{ display: 'grid', gridTemplateColumns: '64px 1fr', height: TOTAL_HEIGHT }}>
           <TimeLabels />
           <div
-            className={`relative transition-colors ${isDragOver ? 'bg-primary-100/50' : ''}`}
-            onDragOver={e => { e.preventDefault(); setIsDragOver(true) }}
-            onDragLeave={() => setIsDragOver(false)}
-            onDrop={handleDrop}
+            className={`relative transition-colors ${drag.ghost?.over === key ? 'bg-primary-100/50' : ''}`}
+            data-drop-date={key}
+            data-slot-px={SLOT_PX}
           >
             <GridLines />
             {dayBookings.length === 0 && (
@@ -700,18 +706,14 @@ function DayView({ currentDate, bookingsByDate, facilities, onBookingClick, canD
               const { top, height } = bookingPos(b)
               if (top >= TOTAL_HEIGHT) return null
               const color = getFacilityColor(b.facility_id, facilities)
-              const draggable = canDrag(b)
+              const handle = drag.handle(b, key)
               return (
                 <div
                   key={b.id}
-                  draggable={draggable}
-                  onDragStart={draggable ? e => {
-                    e.dataTransfer.setData('bookingId', String(b.id))
-                  } : undefined}
-                  onDragEnd={draggable ? () => setIsDragOver(false) : undefined}
+                  {...handle}
                   onClick={() => onBookingClick(b.id)}
                   style={{ top, height, backgroundColor: color, opacity: b.status === 'pending' ? 0.7 : 1 }}
-                  className={`absolute left-2 right-2 rounded-lg text-white p-2 overflow-hidden hover:opacity-90 shadow-md z-10 ${draggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'}`}
+                  className={`absolute left-2 right-2 rounded-lg text-white p-2 overflow-hidden hover:opacity-90 shadow-md z-10 ${'onPointerDown' in handle ? DRAGGABLE : 'cursor-pointer'}`}
                 >
                   <div className="font-bold text-sm truncate">{b.facility_name}</div>
                   <div className="text-xs opacity-90">{b.start_time} – {b.end_time} · {slotsToLabel(b.duration_slots)}</div>
@@ -849,7 +851,7 @@ function BookingPopup({ booking, facilities, currentUserId, onClose, onNavigate,
         <div className="flex items-center justify-between px-4 pt-4 pb-3 border-b border-gray-100">
           <div className="flex items-center gap-2 min-w-0">
             <div className="w-3 h-3 rounded-sm flex-shrink-0" style={{ backgroundColor: color }} />
-            <span className="font-semibold text-gray-900 truncate">{booking.facility_name}</span>
+            <span className="font-semibold text-gray-900 truncate">{booking.ref ? `#${booking.ref} ` : ''}{booking.facility_name}</span>
             <span className={`text-xs px-1.5 py-0.5 rounded-full font-medium flex-shrink-0 ${statusCls}`}>
               {statusLabel}
             </span>
