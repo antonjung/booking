@@ -4,14 +4,7 @@ import client from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 import { Booking, Facility } from '../types'
 import { format } from 'date-fns'
-
-function slotsToLabel(slots: number): string {
-  const hours = Math.floor(slots / 2)
-  const mins = (slots % 2) * 30
-  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`
-  if (hours > 0) return `${hours}h`
-  return `${mins}min`
-}
+import { timeRange, durationLabel, untilLabel } from '../lib/when'
 
 function StatusBadge({ status }: { status: string }) {
   const cls =
@@ -169,11 +162,11 @@ export default function BookingsList() {
                 {bookings.map(b => (
                   <tr key={b.id} className="hover:bg-gray-50">
                     <td className="px-4 py-3">
-                      <div className="font-medium">{format(new Date(b.date), 'd MMM yyyy')}</div>
-                      <div className="text-gray-500 font-mono text-xs">{b.start_time} – {b.end_time}</div>
+                      <div className="font-medium">{format(new Date(b.date), 'd MMM yyyy')}{untilLabel(b)}</div>
+                      <div className="text-gray-500 font-mono text-xs">{timeRange(b)}</div>
                     </td>
                     <td className="px-4 py-3 font-medium">{b.facility_name}</td>
-                    <td className="px-4 py-3 text-gray-500">{slotsToLabel(b.duration_slots)}</td>
+                    <td className="px-4 py-3 text-gray-500">{durationLabel(b)}</td>
                     <td className="px-4 py-3">
                       <div>{b.booker_name}</div>
                       {b.booker_organisation && (
@@ -222,7 +215,7 @@ export default function BookingsList() {
                   <div>
                     <p className="font-medium text-gray-900">{b.facility_name}</p>
                     <p className="text-sm text-gray-500">
-                      {format(new Date(b.date), 'd MMM yyyy')} · {b.start_time} · {slotsToLabel(b.duration_slots)}
+                      {format(new Date(b.date), 'd MMM yyyy')}{untilLabel(b)} · {b.all_day ? 'All day' : b.start_time} · {durationLabel(b)}
                     </p>
                     <p className="text-xs text-gray-400 mt-1">{b.booker_name}</p>
                   </div>

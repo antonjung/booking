@@ -4,14 +4,7 @@ import { useAuth } from '../contexts/AuthContext'
 import client from '../api/client'
 import { Booking } from '../types'
 import { format } from 'date-fns'
-
-function slotsToLabel(slots: number): string {
-  const hours = Math.floor(slots / 2)
-  const mins = (slots % 2) * 30
-  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`
-  if (hours > 0) return `${hours}h`
-  return `${mins}min`
-}
+import { timeRange, durationLabel, untilLabel, lastDate } from '../lib/when'
 
 function StatusBadge({ status }: { status: string }) {
   const cls =
@@ -116,7 +109,7 @@ export default function Dashboard() {
           <div className="card">
             <p className="text-sm text-gray-500">Your Upcoming Approved</p>
             <p className="text-3xl font-bold text-green-600 mt-1">
-              {bookings.filter(b => b.status === 'approved' && b.date >= today).length}
+              {bookings.filter(b => b.status === 'approved' && lastDate(b) >= today).length}
             </p>
           </div>
         </div>
@@ -139,11 +132,11 @@ export default function Dashboard() {
                 >
                   <div className="flex items-center gap-3">
                     <div className="text-sm font-mono font-medium text-gray-700 w-20">
-                      {b.start_time} – {b.end_time || '?'}
+                      {timeRange(b)}
                     </div>
                     <div>
                       <p className="text-sm font-medium text-gray-900">{b.facility_name}</p>
-                      <p className="text-xs text-gray-500">{b.booker_name} · {slotsToLabel(b.duration_slots)}</p>
+                      <p className="text-xs text-gray-500">{b.booker_name} · {durationLabel(b)}</p>
                     </div>
                   </div>
                   <StatusBadge status={b.status} />
@@ -169,7 +162,7 @@ export default function Dashboard() {
               >
                 <div>
                   <p className="text-sm font-medium text-gray-900">{b.facility_name}</p>
-                  <p className="text-xs text-gray-500">{b.date} at {b.start_time} · {slotsToLabel(b.duration_slots)}</p>
+                  <p className="text-xs text-gray-500">{b.date}{untilLabel(b)} · {b.all_day ? 'All day' : `at ${b.start_time}`} · {durationLabel(b)}</p>
                 </div>
                 <StatusBadge status={b.status} />
               </Link>

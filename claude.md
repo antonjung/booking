@@ -40,6 +40,12 @@ All roles can create bookings.
 # users
 Profile: name, email, phone, organisation, contact preference (email / notification / both)
 
+# all-day bookings
+- "All day" replaces start time and duration; stored as `all_day`, `start_time` 00:00, `duration_slots` 48 and an inclusive `end_date` (at most 31 days)
+- Blocks only the booked facility (whole-hall rule still applies), and only once approved
+- A multi-day booking cannot repeat; all-day bookings cannot be dragged to another date
+- Date and time wording lives in `frontend/src/lib/when.ts`
+
 # facilities
 - Types: `room`, `service`, `equipment`
 - `is_whole_hall = true` marks a facility that represents the entire venue (requires all rooms free)
@@ -63,7 +69,7 @@ Profile: name, email, phone, organisation, contact preference (email / notificat
 - Routes: `/` (Calendar), `/dashboard`, `/bookings`, `/bookings/new`, `/bookings/:id`, `/controller`, `/admin/users`, `/admin/facilities`, `/profile`
 
 # version
-Current: `v1.3.0` (shown in top navbar and login screen)
+Current: `v1.4.0` (shown in top navbar and login screen)
 
 # key files
 - `frontend/src/pages/Calendar.tsx` — main calendar with all views, drag-drop, swipe, long press

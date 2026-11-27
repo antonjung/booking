@@ -137,7 +137,7 @@ export default function Login() {
         </p>
 
         <p className="text-center text-xs text-gray-300 mt-4">
-          v1.3.0
+          v1.4.0
         </p>
       </div>
     </div>

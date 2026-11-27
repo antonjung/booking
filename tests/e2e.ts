@@ -147,6 +147,55 @@ async function main() {
   assert.deepEqual((await getDoc(doc(db, 'days', '2027-03-01'))).data()?.slots, {})
   ok('staff delete frees the slot')
 
+  // ---- all day, over several days
+  await signIn('bella@test.local')
+  const fair = (await client.post('/bookings', {
+    facility_id: room.id, date: '2027-04-09', end_date: '2027-04-11', all_day: true,
+  })).data
+  assert.equal(fair.duration_slots, 48)
+  assert.equal(fair.end_date, '2027-04-11')
+  ok('booker requests an all-day booking with an end date')
+  await refused('end date before start is refused', () =>
+    client.post('/bookings', { facility_id: room.id, date: '2027-04-09', end_date: '2027-04-08', all_day: true }), /End date/)
+  await refused('over-long booking is refused', () =>
+    client.post('/bookings', { facility_id: room.id, date: '2027-05-01', end_date: '2027-07-01', all_day: true }), /at most/)
+  await refused('timed booking cannot claim extra hours', () =>
+    setDoc(doc(db, 'bookings', '2'), { id: 2, facility_id: room.id, booker_id: auth.currentUser!.uid, date: '2027-04-20',
+      start_time: '00:00', duration_slots: 48, status: 'pending', controller_id: null, controller_notes: null }))
+  await refused('all-day booking cannot be dragged', () =>
+    client.patch(`/bookings/${fair.id}`, { date: '2027-04-12', start_time: '09:00' }), /cannot be moved/)
+
+  await signIn('colin@test.local')
+  await client.put(`/bookings/${fair.id}/approve`, {})
+  assert.equal((await client.get('/bookings?date=2027-04-10&status=approved')).data.length, 1)
+  assert.equal((await client.get('/bookings?date=2027-04-12')).data.length, 0)
+  ok('it shows on every date it covers')
+
+  await signIn('oscar@test.local')
+  for (const date of ['2027-04-09', '2027-04-10', '2027-04-11']) {
+    await refused(`facility is blocked on ${date}`, () =>
+      client.post('/bookings', { ...request, date }), /conflicts/)
+  }
+  const kitchen = (await (async () => {
+    await signIn('admin@test.local')
+    const k = (await client.post('/facilities', { name: 'Kitchen', type: 'room' })).data
+    await signIn('oscar@test.local')
+    return client.post('/bookings', { ...request, facility_id: k.id, date: '2027-04-10' })
+  })()).data
+  assert.equal(kitchen.status, 'pending')
+  ok('other facilities stay bookable')
+  await client.post('/bookings', { ...request, date: '2027-04-12' })
+  ok('the day after is free')
+  await refused('all-day request over a booked range is refused', () =>
+    client.post('/bookings', { facility_id: room.id, date: '2027-04-08', end_date: '2027-04-09', all_day: true }), /conflicts/)
+
+  await signIn('colin@test.local')
+  await client.delete(`/bookings/${fair.id}`)
+  for (const date of ['2027-04-09', '2027-04-10', '2027-04-11']) {
+    assert.deepEqual((await getDoc(doc(db, 'days', date))).data()?.slots, {})
+  }
+  ok('deleting frees every date')
+
   // ---- sign-up review
   assert.equal((await client.get('/registrations/count')).data.count, 1)
   const pending = (await client.get('/registrations?status=pending')).data[0]

@@ -19,6 +19,13 @@ service cloud.firestore {
     function validDate(d) { return d is string && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
     function validTime(t) { return t is string && t.matches('^[0-2][0-9]:[0-5][0-9]$'); }
     function shortText(v, max) { return v == null || (v is string && v.size() <= max); }
+    // Timed: up to 8 hours. All day: midnight to midnight, with an inclusive end date.
+    function validShape(d) {
+      return (d.get('all_day', false) == false && d.get('end_date', null) == null
+          && d.duration_slots is int && d.duration_slots >= 1 && d.duration_slots <= 16)
+        || (d.get('all_day', false) == true && d.start_time == '00:00' && d.duration_slots == 48
+          && validDate(d.end_date) && d.end_date >= d.date);
+    }
 
     match /users/{uid} {
       allow get: if signedIn() && (request.auth.uid == uid || isStaff());
@@ -55,7 +62,7 @@ service cloud.firestore {
 
       allow create: if member()
         && request.resource.data.keys().hasOnly(['id', 'facility_id', 'booker_id', 'date', 'start_time',
-             'duration_slots', 'status', 'notes', 'organisation', 'batch_id', 'controller_id',
+             'all_day', 'end_date', 'duration_slots', 'status', 'notes', 'organisation', 'batch_id', 'controller_id',
              'controller_notes', 'created_at', 'updated_at'])
         && request.resource.data.id is int
         && string(request.resource.data.id) == id
@@ -63,18 +70,17 @@ service cloud.firestore {
         && request.resource.data.status == 'pending'
         && request.resource.data.controller_id == null
         && request.resource.data.controller_notes == null
-        && request.resource.data.duration_slots is int
-        && request.resource.data.duration_slots >= 1
-        && request.resource.data.duration_slots <= 16
+        && validShape(request.resource.data)
         && validDate(request.resource.data.date)
         && validTime(request.resource.data.start_time)
         && shortText(request.resource.data.notes, 2000)
         && get(/databases/$(database)/documents/facilities/$(string(request.resource.data.facility_id))).data.active == true;
 
       allow update: if isStaff()
-        // owner moves a pending booking
+        // owner moves a pending timed booking
         || (member() && resource.data.booker_id == request.auth.uid
           && resource.data.status == 'pending'
+          && resource.data.get('all_day', false) == false
           && changed().hasOnly(['date', 'start_time', 'updated_at'])
           && validDate(request.resource.data.date)
           && validTime(request.resource.data.start_time))

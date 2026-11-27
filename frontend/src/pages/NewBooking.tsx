@@ -1,8 +1,9 @@
 import { useState, useEffect, FormEvent, useMemo } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import client from '../api/client'
-import { Facility } from '../types'
+import { Booking, Facility } from '../types'
 import { useAuth } from '../contexts/AuthContext'
+import { datesBetween, lastDate, MAX_DAYS } from '../lib/when'
 
 type RepeatType = 'none' | 'weekly' | 'fortnightly' | 'monthly-date' | 'monthly-weekday' | 'custom'
 type RepeatEndType = 'count' | 'until'
@@ -112,6 +113,8 @@ export default function NewBooking() {
   const [date, setDate] = useState(searchParams.get('date') ?? '')
   const [startTime, setStartTime] = useState('09:00')
   const [durationSlots, setDurationSlots] = useState(2)
+  const [allDay, setAllDay] = useState(false)
+  const [endDate, setEndDate] = useState('')
   const [organisation, setOrganisation] = useState('')
   const [notes, setNotes] = useState('')
   const [error, setError] = useState('')
@@ -142,10 +145,12 @@ export default function NewBooking() {
     if (!facilityId || !date || !startTime || !durationSlots) { setConflictWarning(''); return }
     const check = async () => {
       try {
-        const res = await client.get(`/bookings?date=${date}&facility_id=${facilityId}`)
-        const sMin = timeToMin(startTime), eMin = sMin + durationSlots * 30
-        const clash = res.data.find((b: { status: string; start_time: string; duration_slots: number }) => {
-          if (b.status !== 'approved') return false
+        const res = await client.get(`/bookings?facility_id=${facilityId}&status=approved`)
+        const sMin = allDay ? 0 : timeToMin(startTime)
+        const eMin = allDay ? 1440 : sMin + durationSlots * 30
+        const until = allDay && endDate > date ? endDate : date
+        const clash = res.data.find((b: Booking) => {
+          if (b.date > until || lastDate(b) < date) return false
           const bs = timeToMin(b.start_time), be = bs + b.duration_slots * 30
           return sMin < be && eMin > bs
         })
@@ -154,13 +159,17 @@ export default function NewBooking() {
     }
     const t = setTimeout(check, 400)
     return () => clearTimeout(t)
-  }, [facilityId, date, startTime, durationSlots])
+  }, [facilityId, date, startTime, durationSlots, allDay, endDate])
 
   const timeToMin = (t: string) => { const [h, m] = t.split(':').map(Number); return h * 60 + m }
 
+  // A booking that runs over several days cannot also repeat
+  const multiDay = allDay && !!date && endDate > date
+  const dayCount = multiDay ? datesBetween(date, endDate).length : 1
+
   const allDates = useMemo(() =>
-    date ? generateRepeatDates(date, repeatType, repeatEndType, repeatCount, repeatUntil, customDates) : [],
-    [date, repeatType, repeatEndType, repeatCount, repeatUntil, customDates]
+    date ? generateRepeatDates(date, multiDay ? 'none' : repeatType, repeatEndType, repeatCount, repeatUntil, customDates) : [],
+    [date, multiDay, repeatType, repeatEndType, repeatCount, repeatUntil, customDates]
   )
 
   const endTime = useMemo(() => {
@@ -180,11 +189,14 @@ export default function NewBooking() {
     e.preventDefault()
     setError('')
     setIsConflictError(false)
+    if (dayCount > MAX_DAYS) { setError(`A booking can be at most ${MAX_DAYS} days.`); return }
     setLoading(true)
 
     const batchId = allDates.length > 1 ? crypto.randomUUID() : undefined
     const payload = {
       facility_id: parseInt(facilityId),
+      all_day: allDay,
+      end_date: multiDay ? endDate : undefined,
       start_time: startTime,
       duration_slots: durationSlots,
       organisation: organisation.trim() || undefined,
@@ -228,7 +240,8 @@ export default function NewBooking() {
     }
   }
 
-  const isRepeating = repeatType !== 'none'
+  const isRepeating = !multiDay && repeatType !== 'none'
+  const timeText = allDay ? 'all day' : `${startTime}–${endTime}`
 
   return (
     <div className="max-w-xl mx-auto space-y-6">
@@ -293,6 +306,19 @@ export default function NewBooking() {
               className="input" required />
           </div>
 
+          <label className="flex items-center gap-2 text-sm font-medium text-gray-700">
+            <input type="checkbox" checked={allDay} onChange={e => setAllDay(e.target.checked)} className="h-4 w-4" />
+            All day
+          </label>
+
+          {allDay ? (
+            <div>
+              <label className="label">End Date</label>
+              <input type="date" value={endDate} min={date || today}
+                onChange={e => setEndDate(e.target.value)} className="input" />
+              <p className="text-xs text-gray-500 mt-1">Leave blank for a single day.</p>
+            </div>
+          ) : (
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label className="label">Start Time *</label>
@@ -309,12 +335,15 @@ export default function NewBooking() {
               </select>
             </div>
           </div>
+          )}
 
           {date && (
             <div className="text-sm text-gray-600 bg-gray-50 rounded-md px-3 py-2">
               {isRepeating
-                ? `${allDates.length} booking${allDates.length !== 1 ? 's' : ''} · ${startTime}–${endTime} each`
-                : `${date} · ${startTime}–${endTime}`}
+                ? `${allDates.length} booking${allDates.length !== 1 ? 's' : ''} · ${timeText} each`
+                : multiDay
+                  ? `${formatDateFull(date)} to ${formatDateFull(endDate)} · all day · ${dayCount} days`
+                  : `${date} · ${timeText}`}
             </div>
           )}
 
@@ -331,6 +360,7 @@ export default function NewBooking() {
           </div>
 
           {/* ── Repeat ── */}
+          {!multiDay && (
           <div className="border border-gray-200 rounded-lg divide-y divide-gray-100">
             <div className="p-3 flex items-center gap-3">
               <label className="text-sm font-medium text-gray-700 w-16 shrink-0">Repeat</label>
@@ -411,6 +441,7 @@ export default function NewBooking() {
               </div>
             )}
           </div>
+          )}
 
           <div className="flex gap-3 pt-2">
             <button type="button" onClick={() => navigate(-1)} className="btn-secondary flex-1">Cancel</button>

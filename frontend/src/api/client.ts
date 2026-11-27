@@ -4,9 +4,10 @@
 import { sendPasswordResetEmail } from 'firebase/auth'
 import {
   collection, deleteDoc, doc, getCountFromServer, getDoc, getDocs, limit, query,
-  runTransaction, setDoc, updateDoc, where, writeBatch, QueryConstraint,
+  runTransaction, setDoc, updateDoc, where, writeBatch, QueryConstraint, Transaction,
 } from 'firebase/firestore'
 import { auth, createLogin, db } from '../lib/firebase'
+import { bookingDates, lastDate, whenText, MAX_DAYS, When } from '../lib/when'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>
@@ -88,6 +89,15 @@ function toSlot(booking: Row, facility: Row): Slot {
   }
 }
 
+/** The clash records for every date a booking covers. */
+async function readDays(tx: Transaction, booking: Row) {
+  return Promise.all(bookingDates(booking as When).map(async date => {
+    const ref = doc(db, 'days', date)
+    const slots: Record<string, Slot> = { ...((await tx.get(ref)).data()?.slots ?? {}) }
+    return { ref, slots }
+  }))
+}
+
 /** Adds facility and people names. Bookers can only see their own profile. */
 async function describe(bookings: Row[]): Promise<Row[]> {
   const user = await me()
@@ -137,19 +147,28 @@ async function notifyStaff(bookingId: number, message: string) {
 // ---- bookings ---------------------------------------------------------------
 
 async function createBooking(body: Row): Promise<R> {
-  const { facility_id, date, start_time, duration_slots } = body
+  const { facility_id, date } = body
+  const allDay = !!body.all_day
+  const start_time = allDay ? '00:00' : body.start_time
+  const duration_slots = allDay ? 48 : body.duration_slots
   if (!facility_id || !date || !start_time || !duration_slots)
     fail('facility_id, date, start_time, and duration_slots are required')
+  const end_date = allDay ? body.end_date || date : null
+  if (end_date && end_date < date) fail('End date cannot be before the start date')
+  const dates = bookingDates({ date, end_date })
+  if (dates.length > MAX_DAYS) fail(`A booking can be at most ${MAX_DAYS} days`)
 
   const facility = await read('facilities', facility_id)
   if (!facility || !facility.active) fail('Facility not found or inactive')
 
-  const day = await read('days', date)
+  const days = await Promise.all(dates.map(d => read('days', d)))
   const booking: Row = {
     id: newId(),
     facility_id,
     booker_id: uid(),
     date,
+    end_date,
+    all_day: allDay,
     start_time,
     duration_slots,
     status: 'pending',
@@ -161,12 +180,12 @@ async function createBooking(body: Row): Promise<R> {
     created_at: now(),
     updated_at: now(),
   }
-  if (hasClash(day?.slots ?? {}, toSlot(booking, facility), booking.id)) fail(CLASH)
+  if (days.some(day => hasClash(day?.slots ?? {}, toSlot(booking, facility), booking.id))) fail(CLASH)
 
   await setDoc(doc(db, 'bookings', String(booking.id)), booking)
   const user = await me()
   await notifyStaff(booking.id,
-    `New booking request from ${user.name} for ${facility.name} on ${date} at ${start_time}`)
+    `New booking request from ${user.name} for ${facility.name} ${whenText(booking as When)}`)
   return describeOne(booking.id)
 }
 
@@ -180,33 +199,33 @@ async function decide(id: number, approve: boolean, notes: string | null): Promi
     const cancelling = booking.status === 'cancellation_pending'
 
     const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
-    const dayRef = doc(db, 'days', booking.date)
-    const slots: Record<string, Slot> = { ...((await tx.get(dayRef)).data()?.slots ?? {}) }
+    const days = await readDays(tx, booking)
 
     let status: string
     if (cancelling) {
       // The slot stays held until the cancellation is actually approved
       status = approve ? 'cancelled' : 'approved'
-      if (approve) delete slots[String(id)]
+      if (approve) days.forEach(day => delete day.slots[String(id)])
     } else {
       status = approve ? 'approved' : 'denied'
       if (approve) {
         const slot = toSlot(booking, facility ?? fail('Facility not found'))
-        if (hasClash(slots, slot, id)) fail('Cannot approve: conflicts with another approved booking')
-        slots[String(id)] = slot
+        if (days.some(day => hasClash(day.slots, slot, id)))
+          fail('Cannot approve: conflicts with another approved booking')
+        days.forEach(day => { day.slots[String(id)] = slot })
       }
     }
 
-    tx.set(dayRef, { slots })
+    days.forEach(day => tx.set(day.ref, { slots: day.slots }))
     tx.update(ref, { status, controller_id: uid(), controller_notes: notes, updated_at: now() })
     return { booking, facility, cancelling }
   })
 
   const { booking, facility, cancelling } = result
-  const subject = `${facility?.name ?? ''} on ${booking.date}`
+  const subject = `${facility?.name ?? ''} ${whenText(booking as When)}`
   let message = cancelling
     ? `Your cancellation request for ${subject} has been ${approve ? 'approved' : 'declined'}`
-    : `Your booking for ${subject} at ${booking.start_time} has been ${approve ? 'approved' : 'denied'}`
+    : `Your booking for ${subject} has been ${approve ? 'approved' : 'denied'}`
   if (notes) message += `: ${notes}`
   else if (cancelling && !approve) message += ' — the booking remains confirmed'
   await notify(booking.booker_id, id, message, approve ? 'booking_approved' : 'booking_denied')
@@ -224,7 +243,7 @@ async function requestCancellation(id: number, notes: string | null): Promise<R>
   })
   const [user, facility] = await Promise.all([me(), read('facilities', booking.facility_id)])
   await notifyStaff(id,
-    `${user.name} has requested cancellation of their booking for ${facility?.name ?? ''} on ${booking.date} at ${booking.start_time}`)
+    `${user.name} has requested cancellation of their booking for ${facility?.name ?? ''} ${whenText(booking as When)}`)
   return { data: { message: 'Cancellation request submitted' } }
 }
 
@@ -236,6 +255,7 @@ async function reschedule(id: number, body: Row): Promise<R> {
     const ref = doc(db, 'bookings', String(id))
     const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
     if (booking.status !== 'pending') fail('Only pending bookings can be rescheduled')
+    if (booking.all_day) fail('All-day bookings cannot be moved. Delete it and make a new request.')
     const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
       ?? fail('Facility not found')
     const day = (await tx.get(doc(db, 'days', date))).data()
@@ -252,11 +272,10 @@ async function removeBooking(id: number): Promise<R> {
     const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
     if (!staff && booking.status !== 'pending') fail('Only pending bookings can be deleted')
     if (staff) {
-      const dayRef = doc(db, 'days', booking.date)
-      const slots = { ...((await tx.get(dayRef)).data()?.slots ?? {}) }
-      if (slots[String(id)]) {
-        delete slots[String(id)]
-        tx.set(dayRef, { slots })
+      for (const day of await readDays(tx, booking)) {
+        if (!day.slots[String(id)]) continue
+        delete day.slots[String(id)]
+        tx.set(day.ref, { slots: day.slots })
       }
     }
     tx.delete(ref)
@@ -402,10 +421,20 @@ async function handleGet(url: string): Promise<R> {
 
   if (path === '/bookings') {
     const filters: QueryConstraint[] = []
-    if (params.get('date')) filters.push(where('date', '==', params.get('date')))
+    const date = params.get('date')
     if (params.get('status')) filters.push(where('status', '==', params.get('status')))
     if (params.get('facility_id')) filters.push(where('facility_id', '==', Number(params.get('facility_id'))))
-    const rows = await list('bookings', ...filters)
+    let rows: Row[]
+    if (date) {
+      const [starting, allDay] = await Promise.all([
+        list('bookings', ...filters, where('date', '==', date)),
+        list('bookings', ...filters, where('all_day', '==', true)),
+      ])
+      const running = allDay.filter(b => b.date < date && lastDate(b as When) >= date)
+      rows = [...starting, ...running]
+    } else {
+      rows = await list('bookings', ...filters)
+    }
     rows.sort((a, b) => `${b.date} ${b.start_time}`.localeCompare(`${a.date} ${a.start_time}`))
     return { data: await describe(rows) }
   }

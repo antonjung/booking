@@ -4,14 +4,7 @@ import client from '../api/client'
 import { Booking } from '../types'
 import { useAuth } from '../contexts/AuthContext'
 import { format } from 'date-fns'
-
-function slotsToLabel(slots: number): string {
-  const hours = Math.floor(slots / 2)
-  const mins = (slots % 2) * 30
-  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`
-  if (hours > 0) return `${hours}h`
-  return `${mins}min`
-}
+import { durationLabel, untilLabel } from '../lib/when'
 
 function StatusBadge({ status }: { status: string }) {
   const cls =
@@ -148,10 +141,10 @@ export default function BookingDetail() {
         <h2 className="mb-4">Booking Details</h2>
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <InfoField label="Facility" value={booking.facility_name} />
-          <InfoField label="Date" value={format(new Date(booking.date), 'EEEE, d MMMM yyyy')} />
-          <InfoField label="Start Time" value={booking.start_time} />
-          <InfoField label="End Time" value={booking.end_time || '—'} />
-          <InfoField label="Duration" value={slotsToLabel(booking.duration_slots)} />
+          <InfoField label="Date" value={format(new Date(booking.date), 'EEEE, d MMMM yyyy') + untilLabel(booking)} />
+          <InfoField label="Start Time" value={booking.all_day ? 'All day' : booking.start_time} />
+          <InfoField label="End Time" value={booking.all_day ? 'All day' : booking.end_time || '—'} />
+          <InfoField label="Duration" value={durationLabel(booking)} />
           <InfoField label="Booked by" value={booking.booker_name} />
           {booking.booker_organisation && (
             <InfoField label="Organisation" value={booking.booker_organisation} />

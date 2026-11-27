@@ -3,14 +3,7 @@ import { Link } from 'react-router-dom'
 import client from '../api/client'
 import { Booking } from '../types'
 import { format } from 'date-fns'
-
-function slotsToLabel(slots: number): string {
-  const hours = Math.floor(slots / 2)
-  const mins = (slots % 2) * 30
-  if (hours > 0 && mins > 0) return `${hours}h ${mins}min`
-  if (hours > 0) return `${hours}h`
-  return `${mins}min`
-}
+import { timeRange, durationLabel, untilLabel } from '../lib/when'
 
 type RowAction = 'approve' | 'deny' | 'skip'
 
@@ -76,7 +69,7 @@ function BulkReviewModal({ bookings, onClose, onSubmit }: {
             <h2 className="text-lg font-semibold text-gray-900">Review Batch Booking</h2>
             <p className="text-sm text-gray-500 mt-0.5">
               {first.facility_name} · {format(new Date(first.date), 'd MMM')} – {format(new Date(last.date), 'd MMM yyyy')}
-              · {first.start_time}–{first.end_time}
+              · {timeRange(first)}
             </p>
             <p className="text-sm text-gray-600 mt-0.5">
               <span className="font-medium">{first.booker_name}</span>
@@ -116,8 +109,8 @@ function BulkReviewModal({ bookings, onClose, onSubmit }: {
               <div className="flex items-center gap-3">
                 <span className="text-gray-400 text-xs w-5 text-right flex-shrink-0">{i + 1}.</span>
                 <div className="flex-1 min-w-0">
-                  <div className="font-medium text-sm text-gray-900">{format(new Date(b.date), 'EEEE d MMM yyyy')}</div>
-                  <div className="text-xs text-gray-400">{b.start_time}–{b.end_time} · {slotsToLabel(b.duration_slots)}</div>
+                  <div className="font-medium text-sm text-gray-900">{format(new Date(b.date), 'EEEE d MMM yyyy')}{untilLabel(b)}</div>
+                  <div className="text-xs text-gray-400">{timeRange(b)} · {durationLabel(b)}</div>
                 </div>
                 <div className="flex items-center gap-1 flex-shrink-0">
                   {actionBtn(b.id, 'approve', 'Approve', 'bg-green-600 text-white', 'bg-gray-100 text-gray-600 hover:bg-gray-200')}
@@ -192,7 +185,7 @@ function BatchGroup({ bookings, onOpenModal }: {
             </div>
             <div className="text-sm text-gray-600 mt-0.5">
               {format(new Date(first.date), 'd MMM')} – {format(new Date(last.date), 'd MMM yyyy')}
-              {' · '}{first.start_time}–{first.end_time} · {slotsToLabel(first.duration_slots)}
+              {' · '}{timeRange(first)} · {durationLabel(first)}
             </div>
             <div className="text-sm text-gray-600 mt-0.5">
               <span className="font-medium">{first.booker_name}</span>
@@ -234,9 +227,9 @@ function BookingRow({ booking, onAction }: { booking: Booking; onAction: ActionF
             <div className="flex items-center gap-2 flex-wrap">
               <span className="font-semibold text-gray-900">{booking.facility_name}</span>
               <span className="text-gray-400">·</span>
-              <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}</span>
-              <span className="text-sm font-mono text-gray-600">{booking.start_time}–{booking.end_time}</span>
-              <span className="text-sm text-gray-500">({slotsToLabel(booking.duration_slots)})</span>
+              <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}{untilLabel(booking)}</span>
+              <span className="text-sm font-mono text-gray-600">{timeRange(booking)}</span>
+              <span className="text-sm text-gray-500">({durationLabel(booking)})</span>
             </div>
             <div className="mt-1 text-sm text-gray-600">
               <span className="font-medium">{booking.booker_name}</span>
@@ -297,8 +290,8 @@ function CancellationRow({ booking, onAction }: { booking: Booking; onAction: Ac
               <span className="badge-cancellation-pending">Cancel Pending</span>
               <span className="font-semibold text-gray-900">{booking.facility_name}</span>
               <span className="text-gray-400">·</span>
-              <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}</span>
-              <span className="text-sm font-mono text-gray-600">{booking.start_time}–{booking.end_time}</span>
+              <span className="text-sm text-gray-600">{format(new Date(booking.date), 'd MMM yyyy')}{untilLabel(booking)}</span>
+              <span className="text-sm font-mono text-gray-600">{timeRange(booking)}</span>
             </div>
             <div className="mt-1 text-sm text-gray-600">
               <span className="font-medium">{booking.booker_name}</span>
@@ -499,7 +492,7 @@ export default function ControllerPanel() {
                     .sort((a, b) => a.start_time.localeCompare(b.start_time))
                     .map(b => (
                       <tr key={b.id} className="hover:bg-gray-50">
-                        <td className="px-4 py-3 font-mono">{b.start_time}–{b.end_time}</td>
+                        <td className="px-4 py-3 font-mono">{timeRange(b)}</td>
                         <td className="px-4 py-3 font-medium">{b.facility_name}</td>
                         <td className="px-4 py-3">
                           {b.booker_name}
@@ -507,7 +500,7 @@ export default function ControllerPanel() {
                             <span className="text-gray-400 text-xs block">{b.organisation || b.booker_organisation}</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-gray-500">{slotsToLabel(b.duration_slots)}</td>
+                        <td className="px-4 py-3 text-gray-500">{durationLabel(b)}</td>
                       </tr>
                     ))}
                 </tbody>

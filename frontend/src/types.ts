@@ -32,6 +32,8 @@ export interface Booking {
   organisation?: string;
   batch_id?: string;
   date: string;
+  end_date?: string | null;
+  all_day?: boolean;
   start_time: string;
   duration_slots: number;
   end_time: string;

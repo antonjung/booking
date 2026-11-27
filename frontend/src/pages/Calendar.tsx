@@ -8,6 +8,7 @@ import {
 import client from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 import { Booking, Facility } from '../types'
+import { bookingDates, timeRange, durationLabel, untilLabel } from '../lib/when'
 
 type View = 'month' | 'week' | 'day' | 'list'
 
@@ -121,8 +122,10 @@ export default function Calendar() {
   const bookingsByDate = useMemo(() => {
     const map: Record<string, Booking[]> = {}
     for (const b of filteredBookings) {
-      if (!map[b.date]) map[b.date] = []
-      map[b.date].push(b)
+      for (const date of bookingDates(b)) {
+        if (!map[date]) map[date] = []
+        map[date].push(b)
+      }
     }
     for (const key of Object.keys(map)) {
       map[key].sort((a, b) => a.start_time.localeCompare(b.start_time))
@@ -171,7 +174,7 @@ export default function Calendar() {
     navigate(date ? `/bookings/new?date=${date}` : '/bookings/new')
 
   const canDrag = (b: Booking) => {
-    if (b.status !== 'pending') return false
+    if (b.status !== 'pending' || b.all_day) return false
     if (user?.role === 'booker') return b.booker_id === user.id
     return true
   }
@@ -411,7 +414,7 @@ function BookingBlock({ b, facilities, onClick, isDraggable, onDragStart, onDrag
       onDragStart={isDraggable ? onDragStart : undefined}
       onDragEnd={isDraggable ? onDragEnd : undefined}
       onClick={onClick}
-      title={`${b.facility_name} · ${b.start_time}–${b.end_time} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
+      title={`${b.facility_name} · ${timeRange(b)} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
       style={{ top, height, backgroundColor: color, opacity: b.status === 'pending' ? 0.7 : 1 }}
       className={`absolute left-0.5 right-0.5 rounded overflow-hidden z-10 shadow-sm hover:opacity-90 ${isDraggable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'}`}
     >
@@ -420,6 +423,24 @@ function BookingBlock({ b, facilities, onClick, isDraggable, onDragStart, onDrag
           {displayOrg(b)}
         </span>
       )}
+    </div>
+  )
+}
+
+function AllDayChip({ b, facilities, onClick, label }: {
+  b: Booking
+  facilities: Facility[]
+  onClick: () => void
+  label?: string
+}) {
+  return (
+    <div
+      onClick={onClick}
+      title={`${b.facility_name} · All day · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
+      style={{ backgroundColor: getFacilityColor(b.facility_id, facilities), opacity: b.status === 'pending' ? 0.7 : 1 }}
+      className="rounded text-white text-xs px-1 py-0.5 truncate cursor-pointer hover:opacity-90"
+    >
+      {label ?? displayOrg(b)}
     </div>
   )
 }
@@ -491,7 +512,7 @@ function MonthView({ currentDate, bookingsByDate, facilities, todayMidnight, onB
                       <div
                         key={b.id}
                         onClick={e => { e.stopPropagation(); onBookingClick(b.id) }}
-                        title={`${b.facility_name} · ${b.start_time}–${b.end_time} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
+                        title={`${b.facility_name} · ${timeRange(b)} · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`}
                         style={{ backgroundColor: color, opacity: b.status === 'pending' ? 0.5 : 1 }}
                         className="h-6 rounded cursor-pointer hover:opacity-80 transition-opacity flex items-center px-1.5 overflow-hidden"
                       >
@@ -576,6 +597,20 @@ function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBo
         })}
       </div>
 
+      {/* All-day strip */}
+      {weekDays.some(day => (bookingsByDate[format(day, 'yyyy-MM-dd')] || []).some(b => b.all_day)) && (
+        <div className="grid border-b border-gray-200" style={{ gridTemplateColumns: '56px repeat(7, 1fr)' }}>
+          <div className="border-r border-gray-200 bg-gray-50 text-[10px] text-gray-400 text-right pr-2 py-1">All day</div>
+          {weekDays.map(day => (
+            <div key={format(day, 'yyyy-MM-dd')} className="border-l border-gray-200 p-0.5 space-y-0.5 min-w-0">
+              {(bookingsByDate[format(day, 'yyyy-MM-dd')] || []).filter(b => b.all_day).map(b => (
+                <AllDayChip key={b.id} b={b} facilities={facilities} onClick={() => onBookingClick(b.id)} />
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Time grid */}
       <div style={{ display: 'grid', gridTemplateColumns: '56px repeat(7, 1fr)', height: WEEK_TOTAL_HEIGHT }}>
         <TimeLabels slotPx={WEEK_SLOT_PX} />
@@ -593,7 +628,7 @@ function WeekView({ currentDate, bookingsByDate, facilities, todayMidnight, onBo
               onDrop={e => handleDrop(e, key)}
             >
               <GridLines slotPx={WEEK_SLOT_PX} />
-              {dayBookings.map(b => (
+              {dayBookings.filter(b => !b.all_day).map(b => (
                 <BookingBlock
                   key={b.id}
                   b={b}
@@ -638,6 +673,14 @@ function DayView({ currentDate, bookingsByDate, facilities, onBookingClick, canD
 
   return (
     <div className="card p-0 overflow-hidden">
+      {dayBookings.some(b => b.all_day) && (
+        <div className="p-2 space-y-1 border-b border-gray-200">
+          {dayBookings.filter(b => b.all_day).map(b => (
+            <AllDayChip key={b.id} b={b} facilities={facilities} onClick={() => onBookingClick(b.id)}
+              label={`${b.facility_name} · All day · ${bookerLabel(b)}${b.status === 'pending' ? ' (pending)' : ''}`} />
+          ))}
+        </div>
+      )}
       <div className="overflow-y-auto" style={{ maxHeight: '70vh' }}>
         <div style={{ display: 'grid', gridTemplateColumns: '64px 1fr', height: TOTAL_HEIGHT }}>
           <TimeLabels />
@@ -653,7 +696,7 @@ function DayView({ currentDate, bookingsByDate, facilities, onBookingClick, canD
                 No bookings this day
               </div>
             )}
-            {dayBookings.map(b => {
+            {dayBookings.filter(b => !b.all_day).map(b => {
               const { top, height } = bookingPos(b)
               if (top >= TOTAL_HEIGHT) return null
               const color = getFacilityColor(b.facility_id, facilities)
@@ -748,7 +791,7 @@ function ListView({ bookings, facilities, onBookingClick }: {
                       </span>
                     </div>
                     <div className="text-sm text-gray-500">
-                      {b.start_time} – {b.end_time} · {slotsToLabel(b.duration_slots)}
+                      {timeRange(b)} · {durationLabel(b)}{untilLabel(b) && ` · to${untilLabel(b).slice(2)}`}
                     </div>
                     <div className="text-sm text-gray-600 truncate">{bookerLabel(b)}</div>
                   </div>
@@ -820,10 +863,10 @@ function BookingPopup({ booking, facilities, currentUserId, onClose, onNavigate,
 
         <div className="px-4 py-3 space-y-1.5">
           <div className="text-sm font-medium text-gray-800">
-            {format(parseISO(booking.date), 'EEEE, d MMMM yyyy')}
+            {format(parseISO(booking.date), 'EEEE, d MMMM yyyy')}{untilLabel(booking)}
           </div>
           <div className="text-sm text-gray-600">
-            {booking.start_time} – {booking.end_time} · {slotsToLabel(booking.duration_slots)}
+            {timeRange(booking)} · {durationLabel(booking)}
           </div>
           <div className="text-sm text-gray-600">
             {booking.booker_name}
