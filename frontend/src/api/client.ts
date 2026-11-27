@@ -1,7 +1,35 @@
-import supabase from '../lib/supabase'
+// Data layer on Firestore. Keeps the REST-style get/post/put/patch/delete
+// interface the pages were written against. Permissions are enforced by
+// firestore.rules; clash checks use one `days/{date}` document per date.
+import { sendPasswordResetEmail } from 'firebase/auth'
+import {
+  collection, deleteDoc, doc, getCountFromServer, getDoc, getDocs, limit, query,
+  runTransaction, setDoc, updateDoc, where, writeBatch, QueryConstraint,
+} from 'firebase/firestore'
+import { auth, createLogin, db } from '../lib/firebase'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = Record<string, any>
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 type R = { data: any }
+
+interface Slot {
+  facility_id: number
+  start_time: string
+  duration_slots: number
+  type: string
+  is_whole_hall: boolean
+}
+
+const CLASH = 'This time slot conflicts with an existing approved booking'
+
+function fail(message: string): never {
+  throw { response: { data: { error: message } } }
+}
+
+const now = () => new Date().toISOString()
+const newId = () => Date.now() * 1000 + Math.floor(Math.random() * 1000)
+const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null)
 
 function timeToMinutes(t: string) {
   const [h, m] = t.split(':').map(Number)
@@ -12,219 +40,497 @@ function minutesToTime(m: number) {
   return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
 }
 
-function flattenBooking(b: Record<string, unknown>) {
-  const facility = b.facility as Record<string, unknown> | null
-  const booker = b.booker as Record<string, unknown> | null
-  const controller = b.controller as Record<string, unknown> | null
-  const startMin = timeToMinutes(b.start_time as string)
-  const endMin = startMin + (b.duration_slots as number) * 30
+function uid(): string {
+  return auth.currentUser?.uid ?? fail('Not signed in')
+}
+
+async function list(name: string, ...constraints: QueryConstraint[]): Promise<Row[]> {
+  const snap = await getDocs(query(collection(db, name), ...constraints))
+  // A user's id is the document id (a hand-made first admin has no id field)
+  return snap.docs.map(d => name === 'users' ? { ...d.data(), id: d.id } : d.data())
+}
+
+async function read(name: string, id: string | number): Promise<Row | null> {
+  const snap = await getDoc(doc(db, name, String(id)))
+  if (!snap.exists()) return null
+  return name === 'users' ? { ...snap.data(), id: snap.id } : snap.data()
+}
+
+async function me(): Promise<Row> {
+  return (await read('users', uid())) ?? fail('Your account has no access')
+}
+
+const isStaff = (user: Row) => user.role === 'admin' || user.role === 'controller'
+const byName = (a: Row, b: Row) => String(a.name).localeCompare(String(b.name))
+const newestFirst = (a: Row, b: Row) => String(b.created_at).localeCompare(String(a.created_at))
+
+function hasClash(slots: Record<string, Slot>, slot: Slot, bookingId: number) {
+  const start = timeToMinutes(slot.start_time)
+  const end = start + slot.duration_slots * 30
+  return Object.entries(slots).some(([id, other]) => {
+    if (id === String(bookingId)) return false
+    const otherStart = timeToMinutes(other.start_time)
+    const otherEnd = otherStart + other.duration_slots * 30
+    if (start >= otherEnd || end <= otherStart) return false
+    if (other.facility_id === slot.facility_id) return true
+    if (slot.is_whole_hall && other.type === 'room') return true
+    return other.is_whole_hall && slot.type === 'room'
+  })
+}
+
+function toSlot(booking: Row, facility: Row): Slot {
   return {
-    ...b,
-    facility_name: facility?.name ?? '',
-    booker_name: booker?.name ?? '',
-    booker_email: booker?.email ?? '',
-    booker_organisation: booker?.organisation,
-    organisation: b.organisation ?? booker?.organisation ?? null,
-    batch_id: b.batch_id ?? null,
-    controller_name: controller?.name,
-    end_time: minutesToTime(endMin),
-    facility: undefined,
-    booker: undefined,
-    controller: undefined,
+    facility_id: booking.facility_id,
+    start_time: booking.start_time,
+    duration_slots: booking.duration_slots,
+    type: facility.type,
+    is_whole_hall: !!facility.is_whole_hall,
   }
 }
 
-function flattenNotification(n: Record<string, unknown>) {
-  const booking = n.booking as Record<string, unknown> | null
-  const facility = booking?.facility as Record<string, unknown> | null
-  return {
-    ...n,
-    booking_date: booking?.date,
-    booking_start_time: booking?.start_time,
-    facility_name: facility?.name,
-    booking: undefined,
+/** Adds facility and people names. Bookers can only see their own profile. */
+async function describe(bookings: Row[]): Promise<Row[]> {
+  const user = await me()
+  const [facilities, users] = await Promise.all([
+    list('facilities'),
+    isStaff(user) ? list('users') : Promise.resolve([user]),
+  ])
+  const facilityById = new Map(facilities.map(f => [f.id, f]))
+  const userById = new Map(users.map(u => [u.id, u]))
+  return bookings.map(b => {
+    const booker = userById.get(b.booker_id)
+    return {
+      ...b,
+      facility_name: facilityById.get(b.facility_id)?.name ?? '',
+      booker_name: booker?.name ?? '',
+      booker_email: booker?.email ?? '',
+      booker_organisation: booker?.organisation,
+      organisation: b.organisation ?? booker?.organisation ?? null,
+      controller_name: userById.get(b.controller_id)?.name,
+      end_time: minutesToTime(timeToMinutes(b.start_time) + b.duration_slots * 30),
+    }
+  })
+}
+
+async function describeOne(id: number): Promise<R> {
+  const booking = (await read('bookings', id)) ?? fail('Booking not found')
+  return { data: (await describe([booking]))[0] }
+}
+
+// Notification failures must not undo or mask the action that caused them
+async function notify(userId: string, bookingId: number, message: string, type: string) {
+  const id = newId()
+  try {
+    await setDoc(doc(db, 'notifications', String(id)), {
+      id, user_id: userId, booking_id: bookingId, message, type, read: false, created_at: now(),
+    })
+  } catch (e) {
+    console.warn('Notification not sent', e)
   }
 }
 
-const BOOKING_SELECT = `*, facility:facilities!facility_id(name, color), booker:users!fk_bookings_booker(name, email, organisation), controller:users!fk_bookings_controller(name)`
-const NOTIFICATION_SELECT = `*, booking:bookings(date, start_time, facility:facilities!facility_id(name))`
-
-function dbErr(error: { message: string }) {
-  throw { response: { data: { error: error.message } } }
+async function notifyStaff(bookingId: number, message: string) {
+  const staff = await getDocs(collection(db, 'staff'))
+  await Promise.all(staff.docs.map(s => notify(s.id, bookingId, message, 'booking_request')))
 }
 
-async function invokeFunction(name: string, body: unknown, method = 'POST'): Promise<R> {
-  const { data, error } = await supabase.functions.invoke(name, { body, method } as Parameters<typeof supabase.functions.invoke>[1])
-  if (error) {
-    let message = error.message || 'Request failed'
-    try {
-      if ('context' in error && error.context instanceof Response) {
-        const b = await (error.context as Response).json()
-        message = b?.error || message
+// ---- bookings ---------------------------------------------------------------
+
+async function createBooking(body: Row): Promise<R> {
+  const { facility_id, date, start_time, duration_slots } = body
+  if (!facility_id || !date || !start_time || !duration_slots)
+    fail('facility_id, date, start_time, and duration_slots are required')
+
+  const facility = await read('facilities', facility_id)
+  if (!facility || !facility.active) fail('Facility not found or inactive')
+
+  const day = await read('days', date)
+  const booking: Row = {
+    id: newId(),
+    facility_id,
+    booker_id: uid(),
+    date,
+    start_time,
+    duration_slots,
+    status: 'pending',
+    notes: text(body.notes),
+    organisation: text(body.organisation),
+    batch_id: body.batch_id || null,
+    controller_id: null,
+    controller_notes: null,
+    created_at: now(),
+    updated_at: now(),
+  }
+  if (hasClash(day?.slots ?? {}, toSlot(booking, facility), booking.id)) fail(CLASH)
+
+  await setDoc(doc(db, 'bookings', String(booking.id)), booking)
+  const user = await me()
+  await notifyStaff(booking.id,
+    `New booking request from ${user.name} for ${facility.name} on ${date} at ${start_time}`)
+  return describeOne(booking.id)
+}
+
+/** Approve or deny a pending booking, or a pending cancellation. */
+async function decide(id: number, approve: boolean, notes: string | null): Promise<R> {
+  const result = await runTransaction(db, async tx => {
+    const ref = doc(db, 'bookings', String(id))
+    const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
+    if (!['pending', 'cancellation_pending'].includes(booking.status))
+      fail('Only pending or cancellation-pending bookings can be actioned')
+    const cancelling = booking.status === 'cancellation_pending'
+
+    const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
+    const dayRef = doc(db, 'days', booking.date)
+    const slots: Record<string, Slot> = { ...((await tx.get(dayRef)).data()?.slots ?? {}) }
+
+    let status: string
+    if (cancelling) {
+      // The slot stays held until the cancellation is actually approved
+      status = approve ? 'cancelled' : 'approved'
+      if (approve) delete slots[String(id)]
+    } else {
+      status = approve ? 'approved' : 'denied'
+      if (approve) {
+        const slot = toSlot(booking, facility ?? fail('Facility not found'))
+        if (hasClash(slots, slot, id)) fail('Cannot approve: conflicts with another approved booking')
+        slots[String(id)] = slot
       }
-    } catch { /* noop */ }
-    throw { response: { data: { error: message } } }
-  }
-  return { data }
+    }
+
+    tx.set(dayRef, { slots })
+    tx.update(ref, { status, controller_id: uid(), controller_notes: notes, updated_at: now() })
+    return { booking, facility, cancelling }
+  })
+
+  const { booking, facility, cancelling } = result
+  const subject = `${facility?.name ?? ''} on ${booking.date}`
+  let message = cancelling
+    ? `Your cancellation request for ${subject} has been ${approve ? 'approved' : 'declined'}`
+    : `Your booking for ${subject} at ${booking.start_time} has been ${approve ? 'approved' : 'denied'}`
+  if (notes) message += `: ${notes}`
+  else if (cancelling && !approve) message += ' — the booking remains confirmed'
+  await notify(booking.booker_id, id, message, approve ? 'booking_approved' : 'booking_denied')
+
+  return describeOne(id)
 }
+
+async function requestCancellation(id: number, notes: string | null): Promise<R> {
+  const booking = (await read('bookings', id)) ?? fail('Booking not found')
+  if (booking.booker_id !== uid()) fail('Not your booking')
+  if (booking.status !== 'approved') fail('Only approved bookings can be cancelled')
+
+  await updateDoc(doc(db, 'bookings', String(id)), {
+    status: 'cancellation_pending', controller_notes: notes, updated_at: now(),
+  })
+  const [user, facility] = await Promise.all([me(), read('facilities', booking.facility_id)])
+  await notifyStaff(id,
+    `${user.name} has requested cancellation of their booking for ${facility?.name ?? ''} on ${booking.date} at ${booking.start_time}`)
+  return { data: { message: 'Cancellation request submitted' } }
+}
+
+async function reschedule(id: number, body: Row): Promise<R> {
+  const { date, start_time } = body
+  if (!date || !start_time) fail('date and start_time are required')
+
+  await runTransaction(db, async tx => {
+    const ref = doc(db, 'bookings', String(id))
+    const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
+    if (booking.status !== 'pending') fail('Only pending bookings can be rescheduled')
+    const facility = (await tx.get(doc(db, 'facilities', String(booking.facility_id)))).data()
+      ?? fail('Facility not found')
+    const day = (await tx.get(doc(db, 'days', date))).data()
+    if (hasClash(day?.slots ?? {}, toSlot({ ...booking, start_time }, facility), id)) fail(CLASH)
+    tx.update(ref, { date, start_time, updated_at: now() })
+  })
+  return describeOne(id)
+}
+
+async function removeBooking(id: number): Promise<R> {
+  const staff = isStaff(await me())
+  await runTransaction(db, async tx => {
+    const ref = doc(db, 'bookings', String(id))
+    const booking = (await tx.get(ref)).data() ?? fail('Booking not found')
+    if (!staff && booking.status !== 'pending') fail('Only pending bookings can be deleted')
+    if (staff) {
+      const dayRef = doc(db, 'days', booking.date)
+      const slots = { ...((await tx.get(dayRef)).data()?.slots ?? {}) }
+      if (slots[String(id)]) {
+        delete slots[String(id)]
+        tx.set(dayRef, { slots })
+      }
+    }
+    tx.delete(ref)
+  })
+  return { data: { message: 'Booking cancelled' } }
+}
+
+// ---- users ------------------------------------------------------------------
+
+async function setStaff(userId: string, role: string) {
+  const ref = doc(db, 'staff', userId)
+  if (role === 'admin' || role === 'controller') await setDoc(ref, {})
+  else await deleteDoc(ref)
+}
+
+/** Creates a login and profile, or restores a previously removed user. */
+async function addUser(profile: Row, password: string): Promise<{ id: string; restored: boolean }> {
+  const email = String(profile.email).trim().toLowerCase()
+  let id: string
+  let restored = false
+  try {
+    id = await createLogin(email, password)
+  } catch (e) {
+    const code = (e as { code?: string }).code
+    if (code === 'auth/weak-password') fail('Password must be at least 6 characters')
+    if (code === 'auth/invalid-email') fail('Invalid email address')
+    if (code !== 'auth/email-already-in-use') throw e
+    const existing = (await list('users', where('email', '==', email)))[0]
+    if (!existing) fail('This email already has a login with no profile. Delete it in the Firebase console, then try again.')
+    if (!existing.disabled) fail('A user with this email already exists')
+    id = existing.id
+    restored = true
+  }
+
+  const data = {
+    username: profile.username,
+    name: profile.name,
+    organisation: text(profile.organisation),
+    phone: text(profile.phone),
+    role: profile.role || 'booker',
+    contact_preference: profile.contact_preference || 'notification',
+    disabled: false,
+  }
+  const ref = doc(db, 'users', id)
+  if (restored) await updateDoc(ref, data)
+  else await setDoc(ref, { ...data, id, email, created_at: now() })
+  return { id, restored }
+}
+
+async function createUser(body: Row): Promise<R> {
+  const { username, email, password, name } = body
+  if (!username || !email || !password || !name) fail('username, email, password, and name are required')
+  if ((await me()).role !== 'admin') fail('Forbidden: admin only')
+  const { id, restored } = await addUser(body, password)
+  await setStaff(id, body.role || 'booker')
+  // A restored login keeps its old password, so send a link to choose a new one
+  if (restored) await sendPasswordResetEmail(auth, String(email).trim().toLowerCase())
+  return { data: await read('users', id) }
+}
+
+async function editUser(id: string, body: Row): Promise<R> {
+  const updates: Row = {}
+  for (const key of ['username', 'name', 'organisation', 'phone', 'contact_preference']) {
+    if (body[key] !== undefined) updates[key] = body[key]
+  }
+  // Own role is locked by the rules
+  if (body.role !== undefined && id !== uid()) updates.role = body.role
+  await updateDoc(doc(db, 'users', id), updates)
+  if (updates.role) await setStaff(id, updates.role)
+  return { data: await read('users', id) }
+}
+
+// The login itself stays (deleting it needs server code); access is revoked
+async function removeUser(id: string): Promise<R> {
+  if (id === uid()) fail('Cannot delete your own account')
+  await updateDoc(doc(db, 'users', id), { disabled: true })
+  await setStaff(id, 'booker')
+  return { data: { message: 'User deleted' } }
+}
+
+// ---- registrations ----------------------------------------------------------
+
+async function reviewRegistration(id: number, approve: boolean, reason: string | null): Promise<R> {
+  const request = (await list('registration_requests', where('id', '==', id)))[0]
+    ?? fail('Registration request not found')
+  if (request.status !== 'pending') fail('Request has already been reviewed')
+  const ref = doc(db, 'registration_requests', request.email)
+  const reviewed = { reviewed_by: uid(), updated_at: now() }
+
+  if (!approve) {
+    await updateDoc(ref, { ...reviewed, status: 'denied', denial_reason: reason })
+    return { data: { message: 'Registration request denied' } }
+  }
+
+  const existing = (await list('users', where('email', '==', request.email)))[0]
+  if (!existing || existing.disabled) {
+    if (existing && (await me()).role !== 'admin') fail('This user was removed. Ask an admin to add them again.')
+    await addUser({
+      ...request,
+      username: `${request.email.split('@')[0].replace(/[^a-z0-9_]/gi, '')}_${Date.now().toString(36)}`,
+      role: 'booker',
+    }, crypto.randomUUID())
+    // Firebase emails a "set your password" link
+    await sendPasswordResetEmail(auth, request.email)
+  }
+  await updateDoc(ref, { ...reviewed, status: 'approved' })
+  return { data: { message: 'Registration approved' } }
+}
+
+export async function submitRegistration(form: Row): Promise<void> {
+  const email = String(form.email).trim().toLowerCase()
+  try {
+    await setDoc(doc(db, 'registration_requests', email), {
+      id: newId(),
+      name: String(form.name).trim(),
+      email,
+      phone: text(form.phone),
+      organisation: text(form.organisation),
+      notes: text(form.notes),
+      status: 'pending',
+      created_at: now(),
+      updated_at: now(),
+    })
+  } catch (e) {
+    if ((e as { code?: string }).code === 'permission-denied')
+      throw new Error('A request for this email has already been made. If it was approved, use "Forgot password?" on the sign-in page.')
+    throw e
+  }
+}
+
+// ---- routing ----------------------------------------------------------------
+
+async function myNotifications() {
+  return list('notifications', where('user_id', '==', uid()))
+}
+
+// Firestore rejects undefined values
+const clean = (body: Row) => Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined))
 
 async function handleGet(url: string): Promise<R> {
   const [path, qs] = url.split('?')
   const params = new URLSearchParams(qs || '')
 
   if (path === '/bookings') {
-    let q = supabase.from('bookings').select(BOOKING_SELECT)
-    if (params.get('date')) q = q.eq('date', params.get('date')!)
-    if (params.get('status')) q = q.eq('status', params.get('status')!)
-    if (params.get('facility_id')) q = q.eq('facility_id', parseInt(params.get('facility_id')!))
-    q = q.order('date', { ascending: false }).order('start_time', { ascending: false })
-    const { data, error } = await q
-    if (error) dbErr(error)
-    return { data: (data || []).map(b => flattenBooking(b as Record<string, unknown>)) }
+    const filters: QueryConstraint[] = []
+    if (params.get('date')) filters.push(where('date', '==', params.get('date')))
+    if (params.get('status')) filters.push(where('status', '==', params.get('status')))
+    if (params.get('facility_id')) filters.push(where('facility_id', '==', Number(params.get('facility_id'))))
+    const rows = await list('bookings', ...filters)
+    rows.sort((a, b) => `${b.date} ${b.start_time}`.localeCompare(`${a.date} ${a.start_time}`))
+    return { data: await describe(rows) }
   }
 
-  if (path === '/facilities') {
-    const { data, error } = await supabase.from('facilities').select('*').eq('active', true).order('name')
-    if (error) dbErr(error)
-    return { data: data || [] }
-  }
-
-  if (path === '/facilities/all') {
-    const { data, error } = await supabase.from('facilities').select('*').order('name')
-    if (error) dbErr(error)
-    return { data: data || [] }
-  }
-
-  if (path === '/users') {
-    const { data, error } = await supabase.from('users').select('*').order('name')
-    if (error) dbErr(error)
-    return { data: data || [] }
-  }
+  if (path === '/facilities') return { data: (await list('facilities', where('active', '==', true))).sort(byName) }
+  if (path === '/facilities/all') return { data: (await list('facilities')).sort(byName) }
+  if (path === '/users') return { data: (await list('users')).filter(u => !u.disabled).sort(byName) }
 
   if (path === '/notifications') {
-    const { data, error } = await supabase
-      .from('notifications').select(NOTIFICATION_SELECT)
-      .order('read', { ascending: true })
-      .order('created_at', { ascending: false })
-      .limit(50)
-    if (error) dbErr(error)
-    return { data: (data || []).map(n => flattenNotification(n as Record<string, unknown>)) }
-  }
-
-  if (path === '/registrations') {
-    let q = supabase.from('registration_requests').select('*')
-    if (params.get('status')) q = q.eq('status', params.get('status')!)
-    const { data, error } = await q.order('created_at', { ascending: false })
-    if (error) dbErr(error)
-    return { data: data || [] }
-  }
-
-  if (path === '/registrations/count') {
-    const { count, error } = await supabase
-      .from('registration_requests').select('*', { count: 'exact', head: true }).eq('status', 'pending')
-    if (error) dbErr(error)
-    return { data: { count: count || 0 } }
+    const rows = await myNotifications()
+    rows.sort((a, b) => Number(a.read) - Number(b.read) || newestFirst(a, b))
+    return { data: rows.slice(0, 50) }
   }
 
   if (path === '/notifications/count') {
-    const { count, error } = await supabase
-      .from('notifications').select('*', { count: 'exact', head: true }).eq('read', false)
-    if (error) dbErr(error)
-    return { data: { count: count || 0 } }
+    return { data: { count: (await myNotifications()).filter(n => !n.read).length } }
   }
 
-  throw { response: { data: { error: `Unknown GET: ${url}` } } }
+  if (path === '/registrations') {
+    const filters = params.get('status') ? [where('status', '==', params.get('status'))] : []
+    return { data: (await list('registration_requests', ...filters)).sort(newestFirst) }
+  }
+
+  if (path === '/registrations/count') {
+    const snap = await getCountFromServer(
+      query(collection(db, 'registration_requests'), where('status', '==', 'pending')))
+    return { data: { count: snap.data().count } }
+  }
+
+  return fail(`Unknown GET: ${url}`)
 }
 
-async function handlePost(url: string, body?: unknown): Promise<R> {
-  if (url === '/bookings') return invokeFunction('create-booking', body)
-  if (url === '/users') return invokeFunction('admin-user', body, 'POST')
-
+async function handlePost(url: string, body: Row = {}): Promise<R> {
+  if (url === '/bookings') return createBooking(body)
+  if (url === '/users') return createUser(body)
   if (url === '/facilities') {
-    const { data, error } = await supabase.from('facilities').insert(body as object).select().single()
-    if (error) dbErr(error)
+    const id = newId()
+    const data = { active: true, is_whole_hall: false, ...clean(body), id, created_at: now() }
+    await setDoc(doc(db, 'facilities', String(id)), data)
     return { data }
   }
-
-  throw { response: { data: { error: `Unknown POST: ${url}` } } }
+  return fail(`Unknown POST: ${url}`)
 }
 
-async function handlePut(url: string, body?: unknown): Promise<R> {
-  const approveMatch = url.match(/^\/bookings\/(\d+)\/approve$/)
-  if (approveMatch) return invokeFunction('approve-booking', { booking_id: parseInt(approveMatch[1]), ...(body as object) })
+async function handlePut(url: string, body: Row = {}): Promise<R> {
+  let m = url.match(/^\/bookings\/(\d+)\/(approve|deny)$/)
+  if (m) return decide(Number(m[1]), m[2] === 'approve', text(body.controller_notes))
 
-  const denyMatch = url.match(/^\/bookings\/(\d+)\/deny$/)
-  if (denyMatch) return invokeFunction('deny-booking', { booking_id: parseInt(denyMatch[1]), ...(body as object) })
+  m = url.match(/^\/bookings\/(\d+)\/request-cancellation$/)
+  if (m) return requestCancellation(Number(m[1]), text(body.notes))
 
-  const cancelRequestMatch = url.match(/^\/bookings\/(\d+)\/request-cancellation$/)
-  if (cancelRequestMatch) return invokeFunction('request-cancellation', { booking_id: parseInt(cancelRequestMatch[1]), ...(body as object) })
+  m = url.match(/^\/registrations\/(\d+)\/(approve|deny)$/)
+  if (m) return reviewRegistration(Number(m[1]), m[2] === 'approve', text(body.reason))
 
-  const regApproveMatch = url.match(/^\/registrations\/(\d+)\/(approve|deny)$/)
-  if (regApproveMatch) return invokeFunction('review-registration', {
-    request_id: parseInt(regApproveMatch[1]),
-    action: regApproveMatch[2],
-    ...(body as object),
-  })
-
-  const userMatch = url.match(/^\/users\/(.+)$/)
-  if (userMatch) return invokeFunction('admin-user', { id: userMatch[1], ...(body as object) }, 'PUT')
+  m = url.match(/^\/users\/(.+)$/)
+  if (m) return editUser(m[1], body)
 
   if (url === '/notifications/read-all') {
-    const { error } = await supabase.from('notifications').update({ read: true }).eq('read', false)
-    if (error) dbErr(error)
+    const unread = (await myNotifications()).filter(n => !n.read).slice(0, 500)
+    const batch = writeBatch(db)
+    unread.forEach(n => batch.update(doc(db, 'notifications', String(n.id)), { read: true }))
+    await batch.commit()
     return { data: { message: 'All notifications marked as read' } }
   }
 
-  const notifMatch = url.match(/^\/notifications\/(\d+)\/read$/)
-  if (notifMatch) {
-    const { error } = await supabase.from('notifications').update({ read: true }).eq('id', parseInt(notifMatch[1]))
-    if (error) dbErr(error)
+  m = url.match(/^\/notifications\/(\d+)\/read$/)
+  if (m) {
+    await updateDoc(doc(db, 'notifications', m[1]), { read: true })
     return { data: { message: 'Notification marked as read' } }
   }
 
-  const facilityMatch = url.match(/^\/facilities\/(\d+)$/)
-  if (facilityMatch) {
-    const { data, error } = await supabase.from('facilities').update(body as object).eq('id', parseInt(facilityMatch[1])).select().single()
-    if (error) dbErr(error)
-    return { data }
+  m = url.match(/^\/facilities\/(\d+)$/)
+  if (m) {
+    await updateDoc(doc(db, 'facilities', m[1]), clean(body))
+    return { data: await read('facilities', m[1]) }
   }
 
-  throw { response: { data: { error: `Unknown PUT: ${url}` } } }
+  return fail(`Unknown PUT: ${url}`)
 }
 
-async function handlePatch(url: string, body?: unknown): Promise<R> {
-  const match = url.match(/^\/bookings\/(\d+)$/)
-  if (match) return invokeFunction('reschedule-booking', { booking_id: parseInt(match[1]), ...(body as object) })
-  throw { response: { data: { error: `Unknown PATCH: ${url}` } } }
+async function handlePatch(url: string, body: Row = {}): Promise<R> {
+  const m = url.match(/^\/bookings\/(\d+)$/)
+  if (m) return reschedule(Number(m[1]), body)
+  return fail(`Unknown PATCH: ${url}`)
 }
 
 async function handleDelete(url: string): Promise<R> {
-  const bookingMatch = url.match(/^\/bookings\/(\d+)$/)
-  if (bookingMatch) {
-    const { error } = await supabase.from('bookings').delete().eq('id', parseInt(bookingMatch[1]))
-    if (error) dbErr(error)
-    return { data: { message: 'Booking cancelled' } }
-  }
+  let m = url.match(/^\/bookings\/(\d+)$/)
+  if (m) return removeBooking(Number(m[1]))
 
-  const userMatch = url.match(/^\/users\/(.+)$/)
-  if (userMatch) return invokeFunction('admin-user', { id: userMatch[1] }, 'DELETE')
+  m = url.match(/^\/users\/(.+)$/)
+  if (m) return removeUser(m[1])
 
-  const facilityMatch = url.match(/^\/facilities\/(\d+)$/)
-  if (facilityMatch) {
-    const { error } = await supabase.from('facilities').delete().eq('id', parseInt(facilityMatch[1]))
-    if (error) dbErr(error)
+  m = url.match(/^\/facilities\/(\d+)$/)
+  if (m) {
+    const used = await list('bookings', where('facility_id', '==', Number(m[1])), limit(1))
+    if (used.length) fail('This facility has bookings. Make it inactive instead.')
+    await deleteDoc(doc(db, 'facilities', m[1]))
     return { data: { message: 'Facility deleted' } }
   }
 
-  throw { response: { data: { error: `Unknown DELETE: ${url}` } } }
+  return fail(`Unknown DELETE: ${url}`)
+}
+
+/** Gives every failure the same shape the pages read their message from. */
+function wrap(fn: (url: string, body?: Row) => Promise<R>) {
+  return async (url: string, body?: unknown): Promise<R> => {
+    try {
+      return await fn(url, body as Row | undefined)
+    } catch (e) {
+      if ((e as { response?: unknown }).response) throw e
+      const err = e as { code?: string; message?: string }
+      return fail(err.code === 'permission-denied'
+        ? 'You do not have permission to do that'
+        : err.message || 'Request failed')
+    }
+  }
 }
 
 const client = {
-  get: handleGet,
-  post: handlePost,
-  put: handlePut,
-  patch: handlePatch,
-  delete: handleDelete,
+  get: wrap(handleGet),
+  post: wrap(handlePost),
+  put: wrap(handlePut),
+  patch: wrap(handlePatch),
+  delete: wrap(handleDelete),
 }
 
 export default client

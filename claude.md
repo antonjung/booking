@@ -2,13 +2,26 @@
 A PWA app to manage room bookings at a village hall. Configurable for any venue with multiple rooms or facilities.
 
 # tech stack
-- **Frontend**: React + Vite + TypeScript + Tailwind CSS, deployed to Cloudflare Pages (`booking-9c3.pages.dev`)
-- **Database/Auth/API**: Supabase (PostgreSQL + Auth + Edge Functions) at `https://urncbgicbxjwniebfjgt.supabase.co`
-- **Deploy frontend**: `npm run build` then `npx wrangler pages deploy dist --project-name booking` (from `frontend/`)
-- **Deploy Edge Functions**: `supabase functions deploy <name>` (from repo root, requires Supabase CLI)
-- Cloudflare Pages also auto-deploys on push to GitHub (`master` branch)
-- Login uses **email** (not username) — auth managed by Supabase Auth
-- User role stored in `auth.users.app_metadata.role` (synced by `admin-user` Edge Function) and in `public.users.role`
+- **Frontend**: React + Vite + TypeScript + Tailwind CSS, on GitHub Pages: https://antonjung.github.io/booking/
+- **Database/Auth**: Firebase project `hall-booking-antonjung` (Firestore in europe-west2, email+password Auth), free Spark plan
+- **No server code**: no Cloud Functions. The app writes to Firestore directly and `firestore.rules` enforces permissions
+- **Deploy frontend**: push to `master` (`.github/workflows/pages.yml`)
+- **Deploy rules**: `firebase deploy --only firestore:rules,auth`
+- **Test**: `npm test` runs the data layer and rules against local emulators (needs Java). Run it after changing `client.ts` or `firestore.rules`
+- Login uses **email** (not username)
+- User role stored in `users/{uid}.role`; no access without a profile document that is not `disabled`
+
+# data (Firestore collections)
+- `users/{uid}`, `facilities/{id}`, `bookings/{id}`, `notifications/{id}` (ids are numbers, used as document ids)
+- `days/{date}`: approved slots for that date, used for clash checks inside transactions; written by staff only
+- `staff/{uid}`: admin/controller ids, so bookers know who to notify
+- `registration_requests/{email}`: public sign-up form
+
+# limits of the no-server design
+- Notifications are in-app only; the only emails are Firebase's set/reset password ones
+- Deleting a user disables their profile; the Auth login remains (add them again to restore)
+- Admins cannot change another user's password or email
+- First admin is added by hand in the Firebase console (Auth user plus `users/{uid}` with `role`, `name`, `email`)
 
 # user roles
 - **admin** — manage users and facilities; can make bookings
@@ -22,7 +35,7 @@ All roles can create bookings.
 - On creation, controller receives a notification
 - Controller approves or denies; booker is notified of outcome
 - Pending bookings can be rescheduled by drag-and-drop in calendar (bookers: own bookings only; controllers/admins: any)
-- PATCH `/api/bookings/:id` handles reschedule (pending only)
+- `client.patch(`/bookings/:id`)` handles reschedule (pending only)
 
 # users
 Profile: name, email, phone, organisation, contact preference (email / notification / both)
@@ -50,7 +63,7 @@ Profile: name, email, phone, organisation, contact preference (email / notificat
 - Routes: `/` (Calendar), `/dashboard`, `/bookings`, `/bookings/new`, `/bookings/:id`, `/controller`, `/admin/users`, `/admin/facilities`, `/profile`
 
 # version
-Current: `v1.2.0` (shown in top navbar and login screen)
+Current: `v1.3.0` (shown in top navbar and login screen)
 
 # key files
 - `frontend/src/pages/Calendar.tsx` — main calendar with all views, drag-drop, swipe, long press
@@ -59,14 +72,9 @@ Current: `v1.2.0` (shown in top navbar and login screen)
 - `frontend/src/pages/BookingDetail.tsx` — view/edit single booking
 - `frontend/src/pages/ControllerPanel.tsx` — approve/deny queue
 - `frontend/src/components/Layout.tsx` — nav shell
-- `frontend/src/api/client.ts` — compatibility wrapper: maps old Express-style routes to Supabase queries/Edge Functions
-- `frontend/src/lib/supabase.ts` — Supabase JS client (URL + anon key from env)
-- `frontend/src/contexts/AuthContext.tsx` — Supabase Auth (email+password login, session management)
-- `frontend/wrangler.jsonc` — Cloudflare Pages config (`pages_build_output_dir: "dist"`)
-- `supabase/migrations/001_initial_schema.sql` — PostgreSQL schema + RLS policies
-- `supabase/functions/create-booking/` — conflict detection + notification on new booking
-- `supabase/functions/approve-booking/` — approve + notify booker
-- `supabase/functions/deny-booking/` — deny + notify booker
-- `supabase/functions/reschedule-booking/` — reschedule with conflict check
-- `supabase/functions/admin-user/` — create/update/delete Supabase Auth users (admin only)
-- `supabase/functions/_shared/` — shared CORS headers and email utilities (nodemailer/Gmail)
+- `frontend/src/api/client.ts` — data layer: REST-style routes over Firestore, including booking clash checks and notifications
+- `frontend/src/lib/firebase.ts` — Firebase setup and `createLogin` (adds users without signing the admin out)
+- `frontend/src/contexts/AuthContext.tsx` — Firebase Auth login and profile loading
+- `firestore.rules` — permissions
+- `tests/e2e.ts` — emulator tests
+- `supabase/`, `backend/` — earlier versions, no longer used

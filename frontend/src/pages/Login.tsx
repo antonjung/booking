@@ -3,7 +3,8 @@ import { Link } from 'react-router-dom'
 import { useAuth } from '../contexts/AuthContext'
 
 export default function Login() {
-  const { login } = useAuth()
+  const { login, resetPassword } = useAuth()
+  const [info, setInfo] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState('')
@@ -22,6 +23,18 @@ export default function Login() {
       setError(msg || 'Failed to sign in. Please check your credentials.')
     } finally {
       setLoading(false)
+    }
+  }
+
+  const handleForgot = async () => {
+    setError('')
+    setInfo('')
+    if (!email) { setError('Enter your email first, then press "Forgot password?"'); return }
+    try {
+      await resetPassword(email.trim())
+      setInfo('If that address has an account, a reset link is on its way. Check your spam folder.')
+    } catch {
+      setError('Could not send a reset link. Check the email address.')
     }
   }
 
@@ -94,6 +107,13 @@ export default function Login() {
             </div>
           </div>
 
+          {info && <p className="text-sm text-green-700">{info}</p>}
+          <div className="text-right">
+            <button type="button" onClick={handleForgot} className="text-sm text-primary-600 hover:text-primary-800">
+              Forgot password?
+            </button>
+          </div>
+
           <button
             type="submit"
             disabled={loading}
@@ -117,7 +137,7 @@ export default function Login() {
         </p>
 
         <p className="text-center text-xs text-gray-300 mt-4">
-          v1.2.0
+          v1.3.0
         </p>
       </div>
     </div>

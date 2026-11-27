@@ -203,13 +203,17 @@ export default function AdminUsers() {
 
               <div>
                 <label className="label">Email *</label>
-                <input type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} className="input" required />
+                <input type="email" value={form.email} onChange={e => setForm(f => ({ ...f, email: e.target.value }))} className="input disabled:bg-gray-100" required disabled={!!editUser} />
               </div>
 
-              <div>
-                <label className="label">{editUser ? 'New Password (leave blank to keep)' : 'Password *'}</label>
-                <input type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} className="input" required={!editUser} />
-              </div>
+              {editUser ? (
+                <p className="text-xs text-gray-500">To change their password, the user presses "Forgot password?" on the sign-in page. Email addresses cannot be changed.</p>
+              ) : (
+                <div>
+                  <label className="label">Password *</label>
+                  <input type="password" minLength={6} value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))} className="input" required />
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
@@ -229,14 +233,6 @@ export default function AdminUsers() {
                     <option value="booker">Booker</option>
                     <option value="controller">Controller</option>
                     <option value="admin">Admin</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="label">Contact Preference</label>
-                  <select value={form.contact_preference} onChange={e => setForm(f => ({ ...f, contact_preference: e.target.value as UserForm['contact_preference'] }))} className="input">
-                    <option value="both">Email & Notification</option>
-                    <option value="email">Email only</option>
-                    <option value="notification">Notification only</option>
                   </select>
                 </div>
               </div>

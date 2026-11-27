@@ -1,0 +1,133 @@
+rules_version = '2';
+
+// Anyone can create a Firebase Auth account with the public API key, so being
+// signed in grants nothing: access needs a users/{uid} profile, which only
+// staff can create.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function member() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().get('disabled', false) != true;
+    }
+    function isAdmin() { return member() && profile().role == 'admin'; }
+    function isStaff() { return member() && profile().role in ['admin', 'controller']; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function validDate(d) { return d is string && d.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$'); }
+    function validTime(t) { return t is string && t.matches('^[0-2][0-9]:[0-5][0-9]$'); }
+    function shortText(v, max) { return v == null || (v is string && v.size() <= max); }
+
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create: if request.resource.data.role in ['admin', 'controller', 'booker']
+        && request.resource.data.disabled == false
+        && (isAdmin() || (isStaff() && request.resource.data.role == 'booker'));
+      // Admins manage everyone but cannot demote or disable themselves
+      allow update: if (isAdmin()
+          && request.resource.data.role in ['admin', 'controller', 'booker']
+          && !changed().hasAny(['email'])
+          && (uid != request.auth.uid || !changed().hasAny(['role', 'disabled'])))
+        || (member() && uid == request.auth.uid
+          && changed().hasOnly(['name', 'organisation', 'phone', 'contact_preference']));
+      allow delete: if false;
+    }
+
+    // Who to notify about new requests: ids only, so bookers can read it
+    match /staff/{uid} {
+      allow read: if member();
+      allow write: if isAdmin();
+    }
+
+    match /facilities/{id} {
+      allow read: if member();
+      allow create, update: if isAdmin()
+        && string(request.resource.data.id) == id
+        && request.resource.data.type in ['room', 'equipment', 'service'];
+      allow delete: if isAdmin();
+    }
+
+    match /bookings/{id} {
+      allow read: if member();
+
+      allow create: if member()
+        && request.resource.data.keys().hasOnly(['id', 'facility_id', 'booker_id', 'date', 'start_time',
+             'duration_slots', 'status', 'notes', 'organisation', 'batch_id', 'controller_id',
+             'controller_notes', 'created_at', 'updated_at'])
+        && request.resource.data.id is int
+        && string(request.resource.data.id) == id
+        && request.resource.data.booker_id == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.controller_id == null
+        && request.resource.data.controller_notes == null
+        && request.resource.data.duration_slots is int
+        && request.resource.data.duration_slots >= 1
+        && request.resource.data.duration_slots <= 16
+        && validDate(request.resource.data.date)
+        && validTime(request.resource.data.start_time)
+        && shortText(request.resource.data.notes, 2000)
+        && get(/databases/$(database)/documents/facilities/$(string(request.resource.data.facility_id))).data.active == true;
+
+      allow update: if isStaff()
+        // owner moves a pending booking
+        || (member() && resource.data.booker_id == request.auth.uid
+          && resource.data.status == 'pending'
+          && changed().hasOnly(['date', 'start_time', 'updated_at'])
+          && validDate(request.resource.data.date)
+          && validTime(request.resource.data.start_time))
+        // owner asks to cancel an approved booking
+        || (member() && resource.data.booker_id == request.auth.uid
+          && resource.data.status == 'approved'
+          && request.resource.data.status == 'cancellation_pending'
+          && changed().hasOnly(['status', 'controller_notes', 'updated_at'])
+          && shortText(request.resource.data.controller_notes, 2000));
+
+      allow delete: if isStaff()
+        || (member() && resource.data.booker_id == request.auth.uid && resource.data.status == 'pending');
+    }
+
+    // One document per date holding the approved slots, for clash checks
+    match /days/{date} {
+      allow read: if member();
+      allow write: if isStaff();
+    }
+
+    match /notifications/{id} {
+      allow read: if member() && resource.data.user_id == request.auth.uid;
+      allow update: if member() && resource.data.user_id == request.auth.uid
+        && changed().hasOnly(['read']);
+      allow create: if member()
+        && request.resource.data.keys().hasOnly(['id', 'user_id', 'booking_id', 'message', 'type', 'read', 'created_at'])
+        && request.resource.data.read == false
+        && shortText(request.resource.data.message, 3000)
+        && (isStaff()
+          // a booker may only tell staff about their own booking
+          || (request.resource.data.type == 'booking_request'
+            && exists(/databases/$(database)/documents/staff/$(request.resource.data.user_id))
+            && get(/databases/$(database)/documents/bookings/$(string(request.resource.data.booking_id))).data.booker_id == request.auth.uid));
+    }
+
+    // Public sign-up form. The document id is the email address, so there is
+    // only ever one request per address.
+    match /registration_requests/{email} {
+      function validRequest() {
+        let d = request.resource.data;
+        return d.keys().hasOnly(['id', 'name', 'email', 'phone', 'organisation', 'notes', 'status', 'created_at', 'updated_at'])
+          && d.id is int
+          && d.email == email
+          && d.status == 'pending'
+          && d.name is string && d.name.size() > 0 && d.name.size() <= 200
+          && email.size() <= 200
+          && shortText(d.phone, 50)
+          && shortText(d.organisation, 200)
+          && shortText(d.notes, 2000);
+      }
+      allow read: if isStaff();
+      allow create: if validRequest();
+      allow update: if isStaff() || (resource.data.status == 'denied' && validRequest());
+    }
+  }
+}

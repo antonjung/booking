@@ -9,3 +9,7 @@ backend/data/
 .env.production
 .env.*.local
 .claude/settings.local.json
+
+# Firebase emulator logs
+*-debug.log
+.firebase/

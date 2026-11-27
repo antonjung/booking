@@ -12,7 +12,6 @@ export default function Profile() {
   const [name, setName] = useState(user?.name || '')
   const [organisation, setOrganisation] = useState(user?.organisation || '')
   const [phone, setPhone] = useState(user?.phone || '')
-  const [contactPref, setContactPref] = useState<'email' | 'notification' | 'both'>(user?.contact_preference || 'both')
 
   const [currentPass, setCurrentPass] = useState('')
   const [newPass, setNewPass] = useState('')
@@ -29,7 +28,7 @@ export default function Profile() {
     setProfileLoading(true)
 
     try {
-      await updateUser({ name, organisation, phone, contact_preference: contactPref as 'email' | 'notification' | 'both' })
+      await updateUser({ name, organisation, phone })
       setProfileMsg({ type: 'success', text: 'Profile updated successfully.' })
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
@@ -113,16 +112,6 @@ export default function Profile() {
           <div>
             <label className="label">Phone Number</label>
             <input type="tel" value={phone} onChange={e => setPhone(e.target.value)} className="input" placeholder="+44 7700 900000" />
-          </div>
-
-          <div>
-            <label className="label">Contact Preference</label>
-            <select value={contactPref} onChange={e => setContactPref(e.target.value as 'email' | 'notification' | 'both')} className="input">
-              <option value="both">Email & In-app Notification</option>
-              <option value="email">Email only</option>
-              <option value="notification">In-app Notification only</option>
-            </select>
-            <p className="text-xs text-gray-500 mt-1">How you would like to be notified about booking updates.</p>
           </div>
 
           <button type="submit" disabled={profileLoading} className="btn-primary w-full">

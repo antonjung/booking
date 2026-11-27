@@ -1,6 +1,6 @@
 import { useState, FormEvent } from 'react'
 import { Link, Navigate } from 'react-router-dom'
-import supabase from '../lib/supabase'
+import { submitRegistration } from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 
 export default function Register() {
@@ -23,26 +23,10 @@ export default function Register() {
     setLoading(true)
 
     try {
-      const { data, error: fnError } = await supabase.functions.invoke('submit-registration', {
-        body: { name: name.trim(), email: email.trim().toLowerCase(), phone: phone.trim(), organisation: organisation.trim(), notes: notes.trim() },
-      })
-
-      if (fnError) {
-        let msg = fnError.message || 'Submission failed'
-        try {
-          if ('context' in fnError && fnError.context instanceof Response) {
-            const b = await (fnError.context as Response).json()
-            msg = b?.error || msg
-          }
-        } catch { /* noop */ }
-        setError(msg)
-      } else if (data?.error) {
-        setError(data.error)
-      } else {
-        setSubmitted(true)
-      }
-    } catch {
-      setError('Something went wrong. Please try again.')
+      await submitRegistration({ name, email, phone, organisation, notes })
+      setSubmitted(true)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong. Please try again.')
     } finally {
       setLoading(false)
     }

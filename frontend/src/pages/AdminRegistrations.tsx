@@ -16,7 +16,7 @@ export default function AdminRegistrations() {
   const [actionError, setActionError] = useState('')
   const [copied, setCopied] = useState(false)
 
-  const registerUrl = `${window.location.origin}/register`
+  const registerUrl = `${window.location.origin}${import.meta.env.BASE_URL}register`
 
   const load = async () => {
     setLoading(true)
@@ -106,7 +106,7 @@ export default function AdminRegistrations() {
           </div>
           <div className="flex-1 space-y-3">
             <p className="text-sm text-gray-600">
-              Share this link or QR code so new users can submit a registration request. You'll be notified and can approve or deny access from this page.
+              Share this link or QR code so new users can submit a registration request. New requests show as a count in the menu. Approving emails them a set-password link; denying sends no email.
             </p>
             <div className="flex items-center gap-2">
               <code className="flex-1 text-sm bg-gray-100 rounded-lg px-3 py-2 text-gray-700 truncate">

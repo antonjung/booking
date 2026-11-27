@@ -2,13 +2,18 @@
   "name": "village-hall-booking",
   "version": "1.0.0",
   "private": true,
-  "workspaces": ["backend", "frontend"],
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
   "scripts": {
     "dev": "concurrently \"npm run dev --workspace=backend\" \"npm run dev --workspace=frontend\"",
     "build": "npm run build --workspace=backend && npm run build --workspace=frontend",
-    "install:all": "npm install"
+    "install:all": "npm install",
+    "test": "firebase emulators:exec --only auth,firestore --project hall-booking-antonjung \"tsx tests/e2e.ts\""
   },
   "devDependencies": {
-    "concurrently": "^8.2.2"
+    "concurrently": "^8.2.2",
+    "tsx": "^4.23.15"
   }
 }

@@ -1,0 +1,183 @@
+// Runs the app's data layer against local emulators with the real
+// firestore.rules. Use `npm test` (needs Java and the Firebase CLI).
+import assert from 'node:assert/strict'
+
+// Never let this run against the live project
+process.env.VITE_USE_EMULATORS = '1'
+assert.ok(process.env.FIRESTORE_EMULATOR_HOST, 'Run with `npm test` so the emulators are used')
+
+const PROJECT = 'hall-booking-antonjung'
+const PASSWORD = 'test-password-1'
+
+async function main() {
+  const { auth, db } = await import('../frontend/src/lib/firebase')
+  const { default: client, submitRegistration } = await import('../frontend/src/api/client')
+  const { createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } = await import('firebase/auth')
+  const { doc, getDoc, getDocs, setDoc, updateDoc, collection } = await import('firebase/firestore')
+
+  const signIn = (email: string) => signInWithEmailAndPassword(auth, email, PASSWORD)
+  const errorOf = (e: unknown) => (e as { response?: { data?: { error?: string } } }).response?.data?.error ?? String(e)
+  let passed = 0
+  const ok = (name: string) => { passed++; console.log(`  ok  ${name}`) }
+  const refused = async (name: string, action: () => Promise<unknown>, pattern = /permission|insufficient/i) => {
+    await assert.rejects(action, e => {
+      assert.match(errorOf(e), pattern, name)
+      return true
+    }, name)
+    ok(name)
+  }
+
+  // First admin, made the way the console would: a login plus a minimal profile
+  const admin = (await createUserWithEmailAndPassword(auth, 'admin@test.local', PASSWORD)).user
+  const seeded = await fetch(
+    `http://${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/${PROJECT}/databases/(default)/documents/users/${admin.uid}`,
+    {
+      method: 'PATCH',
+      headers: { Authorization: 'Bearer owner', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: {
+        name: { stringValue: 'Ada Admin' }, email: { stringValue: 'admin@test.local' }, role: { stringValue: 'admin' },
+      } }),
+    })
+  assert.ok(seeded.ok)
+  await setDoc(doc(db, 'staff', admin.uid), {})
+
+  const room = (await client.post('/facilities', { name: 'Small Room', type: 'room', capacity: undefined })).data
+  const hall = (await client.post('/facilities', { name: 'Whole Hall', type: 'room', is_whole_hall: true })).data
+  ok('admin adds facilities')
+
+  const person = (name: string, role: string) => ({
+    username: name, name, email: `${name}@test.local`, password: PASSWORD, role,
+  })
+  const booker = (await client.post('/users', person('bella', 'booker'))).data
+  const other = (await client.post('/users', person('oscar', 'booker'))).data
+  await client.post('/users', person('colin', 'controller'))
+  assert.equal(auth.currentUser?.uid, admin.uid)
+  assert.equal((await client.get('/users')).data.length, 4)
+  ok('admin adds users and stays signed in')
+
+  // ---- sign-up form
+  await signOut(auth)
+  await submitRegistration({ name: 'Nina New', email: 'Nina@test.local' })
+  ok('signed-out visitor can request access')
+  await assert.rejects(() => submitRegistration({ name: 'Nina Again', email: 'nina@test.local' }), /already been made/)
+  ok('second request for the same email is refused')
+  await refused('signed-out visitor cannot read requests', () => client.get('/registrations'), /permission|signed in/i)
+
+  // ---- a self-made login with no profile
+  await createUserWithEmailAndPassword(auth, 'stranger@test.local', PASSWORD)
+  await refused('stranger cannot read bookings', () => getDocs(collection(db, 'bookings')))
+  await refused('stranger cannot read facilities', () => getDocs(collection(db, 'facilities')))
+  await refused('stranger cannot make themselves a profile', () =>
+    setDoc(doc(db, 'users', auth.currentUser!.uid), { name: 'x', role: 'admin', disabled: false }))
+
+  // ---- booking
+  await signIn('bella@test.local')
+  const request = { facility_id: room.id, date: '2027-03-01', start_time: '10:00', duration_slots: 4, notes: 'Yoga' }
+  const first = (await client.post('/bookings', request)).data
+  assert.equal(first.status, 'pending')
+  assert.equal(first.facility_name, 'Small Room')
+  assert.equal(first.booker_name, 'bella')
+  assert.equal(first.end_time, '12:00')
+  ok('booker creates a booking')
+
+  await refused('booker cannot approve', () => client.put(`/bookings/${first.id}/approve`, {}))
+  await refused('booker cannot approve by writing directly', () =>
+    updateDoc(doc(db, 'bookings', String(first.id)), { status: 'approved' }))
+  await refused('booker cannot write the clash record', () => setDoc(doc(db, 'days', '2027-03-01'), { slots: {} }))
+  await refused('booker cannot make themselves admin', () =>
+    updateDoc(doc(db, 'users', booker.id), { role: 'admin' }))
+  await refused('booker cannot read another user', () => getDoc(doc(db, 'users', other.id)))
+  await refused('booker cannot add a facility', () => client.post('/facilities', { name: 'Shed', type: 'room' }))
+  await refused('booker cannot book as someone else', () =>
+    setDoc(doc(db, 'bookings', '1'), { ...request, id: 1, booker_id: other.id, status: 'pending', controller_id: null, controller_notes: null }))
+
+  await signIn('oscar@test.local')
+  const rival = (await client.post('/bookings', { ...request, start_time: '11:00' })).data
+  await refused('booker cannot move another booking', () =>
+    client.patch(`/bookings/${first.id}`, { date: '2027-03-02', start_time: '09:00' }))
+  await refused('booker cannot delete another booking', () => client.delete(`/bookings/${first.id}`))
+
+  // ---- approval and clashes
+  await signIn('colin@test.local')
+  assert.equal((await client.get('/notifications/count')).data.count, 2)
+  ok('staff are told about new requests')
+  const approved = (await client.put(`/bookings/${first.id}/approve`, { controller_notes: 'Enjoy' })).data
+  assert.equal(approved.status, 'approved')
+  assert.equal(approved.controller_name, 'colin')
+  ok('controller approves')
+  await refused('overlapping request cannot also be approved', () =>
+    client.put(`/bookings/${rival.id}/approve`, {}), /conflicts/)
+  assert.equal((await client.put(`/bookings/${rival.id}/deny`, {})).data.status, 'denied')
+  ok('controller denies')
+
+  await signIn('oscar@test.local')
+  await refused('whole hall clashes with an approved room', () =>
+    client.post('/bookings', { ...request, facility_id: hall.id }), /conflicts/)
+  const later = (await client.post('/bookings', { ...request, start_time: '12:00' })).data
+  await refused('cannot move into an approved slot', () =>
+    client.patch(`/bookings/${later.id}`, { date: '2027-03-01', start_time: '11:00' }), /conflicts/)
+  assert.equal((await client.patch(`/bookings/${later.id}`, { date: '2027-03-02', start_time: '09:00' })).data.date, '2027-03-02')
+  ok('booker moves own pending booking')
+  await client.delete(`/bookings/${later.id}`)
+  ok('booker deletes own pending booking')
+
+  // ---- notifications and cancellation
+  await signIn('bella@test.local')
+  const mine = (await client.get('/notifications')).data
+  assert.equal(mine.length, 1)
+  assert.match(mine[0].message, /approved: Enjoy/)
+  await client.put(`/notifications/${mine[0].id}/read`)
+  assert.equal((await client.get('/notifications/count')).data.count, 0)
+  await client.put('/notifications/read-all')
+  ok('booker reads own notification')
+  await refused('booker cannot delete an approved booking', () => client.delete(`/bookings/${first.id}`), /pending/)
+  await client.put(`/bookings/${first.id}/request-cancellation`, {})
+  ok('booker asks to cancel')
+  await refused('slot stays held while cancellation waits', () => client.post('/bookings', request), /conflicts/)
+
+  await signIn('colin@test.local')
+  assert.equal((await client.put(`/bookings/${first.id}/approve`, {})).data.status, 'cancelled')
+  await signIn('bella@test.local')
+  const again = (await client.post('/bookings', request)).data
+  ok('slot is free after cancellation is approved')
+
+  await signIn('colin@test.local')
+  await client.put(`/bookings/${again.id}/approve`, {})
+  await client.delete(`/bookings/${again.id}`)
+  assert.deepEqual((await getDoc(doc(db, 'days', '2027-03-01'))).data()?.slots, {})
+  ok('staff delete frees the slot')
+
+  // ---- sign-up review
+  assert.equal((await client.get('/registrations/count')).data.count, 1)
+  const pending = (await client.get('/registrations?status=pending')).data[0]
+  await client.put(`/registrations/${pending.id}/approve`, {})
+  assert.equal((await client.get('/registrations/count')).data.count, 0)
+  assert.equal(auth.currentUser?.email, 'colin@test.local')
+  await signIn('admin@test.local')
+  const nina = (await client.get('/users')).data.find((u: { email: string }) => u.email === 'nina@test.local')
+  assert.equal(nina.role, 'booker')
+  ok('controller approves a sign-up request')
+
+  // ---- user management
+  await refused('facility with bookings is kept', () => client.delete(`/facilities/${room.id}`), /has bookings/)
+  await client.put(`/users/${other.id}`, { role: 'controller', name: 'oscar' })
+  assert.ok((await getDoc(doc(db, 'staff', other.id))).exists())
+  ok('admin changes a role')
+  await client.delete(`/users/${other.id}`)
+  assert.ok(!(await client.get('/users')).data.some((u: { id: string }) => u.id === other.id))
+  await signIn('oscar@test.local')
+  await refused('removed user loses access', () => getDocs(collection(db, 'bookings')))
+  await signIn('admin@test.local')
+  await client.post('/users', person('oscar', 'booker'))
+  await signIn('oscar@test.local')
+  await getDocs(collection(db, 'bookings'))
+  ok('removed user can be added back')
+
+  console.log(`\n${passed} checks passed`)
+  process.exit(0)
+}
+
+main().catch(e => {
+  console.error('FAILED:', e?.response?.data?.error ?? e)
+  process.exit(1)
+})
